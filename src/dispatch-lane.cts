@@ -37,7 +37,7 @@ import {
   prepareWriteRoleGuard,
   restoreFromSnapshotDir,
   revertWriteRoleGuard,
-  runVerifyCommands,
+  runVerifyCommandsAsync,
   type WriteRoleGuard,
 } from './dispatch-verify.cjs';
 import { REVIEWER_LANES } from './review-lane-descriptor.cjs';
@@ -183,9 +183,9 @@ export function strictReadDispatchLoopConfig(
   if (!maxFixerFiles.ok) return maxFixerFiles;
   const maxTotalRetries = readNumStrict(dl, 'max_total_retries', 2, 0, 10);
   if (!maxTotalRetries.ok) return maxTotalRetries;
-  const verifyTimeoutMs = readNumStrict(dl, 'verify_timeout_ms', 120_000, 100);
+  const verifyTimeoutMs = readNumStrict(dl, 'verify_timeout_ms', 120_000, 100, 600_000);
   if (!verifyTimeoutMs.ok) return verifyTimeoutMs;
-  const idleTimeoutMs = readNumStrict(dl, 'idle_timeout_ms', DEFAULT_IDLE_TIMEOUT_MS, 50);
+  const idleTimeoutMs = readNumStrict(dl, 'idle_timeout_ms', DEFAULT_IDLE_TIMEOUT_MS, 50, 600_000);
   if (!idleTimeoutMs.ok) return idleTimeoutMs;
 
   if (dl.verify_commands !== undefined && !Array.isArray(dl.verify_commands)) {
@@ -1044,11 +1044,22 @@ function isControllerPidAlive(pid: number): boolean {
   }
 }
 
-function acquireControllerLock(phaseDir: string, totalTimeoutMs: number): () => void {
+export function acquireControllerLock(
+  phaseDir: string,
+  totalTimeoutMs: number,
+  opts: {
+    readonly verifyTimeoutMs?: number;
+    readonly staleMs?: number;
+    readonly heartbeatIntervalMs?: number;
+    readonly onHeartbeat?: (active: boolean) => void;
+  } = {},
+): () => void {
   fs.mkdirSync(phaseDir, { recursive: true });
   const lockPath = path.join(phaseDir, 'DISPATCH-LOOP.lock');
   const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-  const staleMs = Math.max(60_000, totalTimeoutMs * 2);
+  const staleMs =
+    opts.staleMs ??
+    Math.max(60_000, totalTimeoutMs * 2, (opts.verifyTimeoutMs ?? 120_000) * 2);
   let fd: number;
   try {
     fd = fs.openSync(lockPath, 'wx');
@@ -1079,12 +1090,19 @@ function acquireControllerLock(phaseDir: string, totalTimeoutMs: number): () => 
   }
   const heartbeat = setInterval(() => {
     try {
+      if (!fs.existsSync(lockPath) || fs.readFileSync(lockPath, 'utf8').trim() !== lockToken) {
+        clearInterval(heartbeat);
+        opts.onHeartbeat?.(false);
+        return;
+      }
       const now = new Date();
       fs.utimesSync(lockPath, now, now);
+      opts.onHeartbeat?.(true);
     } catch {
-      /* ignore if released */
+      clearInterval(heartbeat);
+      opts.onHeartbeat?.(false);
     }
-  }, 10_000);
+  }, opts.heartbeatIntervalMs ?? 10_000);
   heartbeat.unref();
 
   return () => {
@@ -1158,7 +1176,9 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
 
   let releaseLock: () => void;
   try {
-    releaseLock = acquireControllerLock(opts.phaseDir, cfg.totalTimeoutMs);
+    releaseLock = acquireControllerLock(opts.phaseDir, cfg.totalTimeoutMs, {
+      verifyTimeoutMs: cfg.verifyTimeoutMs,
+    });
   } catch (err) {
     const fallback = createInitialLoopState(opts.mode, { autoMode: opts.autoMode ?? false });
     return {
@@ -1253,7 +1273,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           break;
         }
         const beforeVerifyDirty = new Set(beforeVerifyRes.files);
-        const verifyRes = runVerifyCommands(opts.repoRoot, cfg.verifyCommands, {
+        const verifyRes = await runVerifyCommandsAsync(opts.repoRoot, cfg.verifyCommands, {
           timeoutMs: cfg.verifyTimeoutMs,
           allowEmpty: cfg.allowEmptyVerify,
         });

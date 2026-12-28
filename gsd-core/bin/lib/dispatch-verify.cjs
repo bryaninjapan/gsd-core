@@ -5,6 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.PROTECTED_PLANNING_FILES = exports.DEFAULT_MAX_FIXER_FILES = exports.DEFAULT_VERIFY_TIMEOUT_MS = void 0;
 exports.runVerifyCommands = runVerifyCommands;
+exports.runVerifyCommandsAsync = runVerifyCommandsAsync;
 exports.captureProtectedSnapshots = captureProtectedSnapshots;
 exports.auditAndRestoreProtectedSnapshots = auditAndRestoreProtectedSnapshots;
 exports.prepareWriteRoleGuard = prepareWriteRoleGuard;
@@ -89,6 +90,123 @@ function runVerifyCommands(repoRoot, commands, opts = {}) {
         });
         if (!passed) {
             const sig = timedOut ? 'timeout' : `exit-${res.status ?? 'err'}`;
+            const id = `VR-${shortHash(`${trimmed}:${sig}`)}`;
+            const evidenceSnippet = stderr || stdout || `command failed (${sig})`;
+            findings.push({
+                id,
+                sourceKind: 'code',
+                severity: 'critical',
+                preDowngradeSeverity: 'critical',
+                downgraded: false,
+                dimension: 'verify-runner',
+                title: `Verify command failed: ${trimmed}`,
+                description: `Command "${trimmed}" failed (${sig}): ${evidenceSnippet}`,
+                recurrence: 1,
+                disposition: 'open',
+                driftDetected: false,
+                driftFields: [],
+            });
+        }
+    }
+    return {
+        passed: findings.length === 0,
+        skipped: results.length === 0,
+        results,
+        findings,
+    };
+}
+function runSingleVerifyCommandAsync(repoRoot, command, timeoutMs) {
+    return new Promise((resolve) => {
+        const child = (0, node_child_process_1.spawn)(command, [], {
+            shell: true,
+            cwd: repoRoot,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        let stdout = '';
+        let stderr = '';
+        let timedOut = false;
+        let settled = false;
+        const cap = 4 * 1024 * 1024;
+        const finish = (status, errorMessage) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({ status, timedOut, stdout, stderr, errorMessage });
+        };
+        child.stdout?.on('data', (chunk) => {
+            if (stdout.length < cap)
+                stdout += chunk.toString('utf8');
+        });
+        child.stderr?.on('data', (chunk) => {
+            if (stderr.length < cap)
+                stderr += chunk.toString('utf8');
+        });
+        child.on('error', (err) => finish(null, err.message));
+        child.on('close', (code) => finish(code, ''));
+        const timer = setTimeout(() => {
+            timedOut = true;
+            if (process.platform === 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+                (0, node_child_process_1.spawnSync)('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
+                    encoding: 'utf8',
+                    timeout: 5_000,
+                });
+            }
+            try {
+                child.kill('SIGKILL');
+            }
+            catch {
+                /* ignore */
+            }
+            setTimeout(() => finish(null, 'verify command timed out'), 250).unref();
+        }, timeoutMs);
+        timer.unref();
+    });
+}
+/**
+ * Non-blocking async variant of `runVerifyCommands` so the controller event loop
+ * (e.g. lock heartbeats) keeps running while verify commands execute.
+ */
+async function runVerifyCommandsAsync(repoRoot, commands, opts = {}) {
+    const results = [];
+    const findings = [];
+    const nonEmptyCommands = commands.map((c) => c.trim()).filter(Boolean);
+    if (nonEmptyCommands.length === 0) {
+        if (opts.allowEmpty === true) {
+            return { passed: true, skipped: true, results, findings };
+        }
+        findings.push({
+            id: 'VR-empty',
+            sourceKind: 'code',
+            severity: 'critical',
+            preDowngradeSeverity: 'critical',
+            downgraded: false,
+            dimension: 'verify-runner',
+            title: 'No verify commands configured',
+            description: 'verify_commands is empty (fail-closed; pass allowEmpty: true to bypass)',
+            recurrence: 1,
+            disposition: 'open',
+            driftDetected: false,
+            driftFields: [],
+        });
+        return { passed: false, skipped: true, results, findings };
+    }
+    for (const trimmed of nonEmptyCommands) {
+        const res = await runSingleVerifyCommandAsync(repoRoot, trimmed, opts.timeoutMs ?? exports.DEFAULT_VERIFY_TIMEOUT_MS);
+        const passed = !res.timedOut && res.status === 0 && !res.errorMessage;
+        const stdout = truncateText(res.stdout);
+        const stderr = truncateText(res.stderr || res.errorMessage);
+        results.push({
+            command: trimmed,
+            passed,
+            exitCode: res.status,
+            timedOut: res.timedOut,
+            stdout,
+            stderr,
+        });
+        if (!passed) {
+            const sig = res.timedOut ? 'timeout' : `exit-${res.status ?? 'err'}`;
             const id = `VR-${shortHash(`${trimmed}:${sig}`)}`;
             const evidenceSnippet = stderr || stdout || `command failed (${sig})`;
             findings.push({

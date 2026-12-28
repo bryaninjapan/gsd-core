@@ -437,5 +437,14 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     const canMerged = deduplicateCrossFormatFindings([can2], [can1]);
     assert.equal(canMerged.length, 1);
     assert.equal(canMerged[0].driftDetected, true);
+
+    // Arbitration B5: trailing text, quoted blockquotes, fenced examples, and conditional negations must NOT pass
+    assert.equal(parseCheckOutput('plan-check', '## Result\nPASSED but 3 blockers').ok, false);
+    assert.equal(parseCheckOutput('code-review', '## Summary\nCLEAN except auth race').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '> status: passed\nStill reviewing').ok, false);
+    assert.equal(parseCheckOutput('code-review', '```\nstatus: passed\n```\nPending check').ok, false);
+    assert.equal(parseCheckOutput('plan-check', 'not yet passed\nPASSED? No').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '## Result\nPASSED\n').explicitPass, true);
+    assert.equal(parseCheckOutput('code-review', '## Summary\nNo issues found.\n').explicitPass, true);
   });
 });

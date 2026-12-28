@@ -460,7 +460,8 @@ function prefixOfFindingId(id: string): string | undefined {
 
 function openFindingToNormalized(open: OpenFinding): NormalizedFinding {
   const norm = normalizeSeverity(open.severity, prefixOfFindingId(open.id));
-  const severity: CanonicalSeverity = norm.severity ?? 'warning';
+  const missingOrDrifted = !norm.severity || norm.drifted;
+  const severity: CanonicalSeverity = missingOrDrifted ? 'critical' : norm.severity!;
   const text = open.text ?? open.title ?? '';
   const citations = extractCitations(text);
   const firstCitation = citations[0];
@@ -476,8 +477,8 @@ function openFindingToNormalized(open: OpenFinding): NormalizedFinding {
     ...(firstCitation ? { evidenceFile: firstCitation.path, evidenceLine: firstCitation.line } : {}),
     recurrence: 1,
     disposition: 'open',
-    driftDetected: norm.drifted,
-    driftFields: [],
+    driftDetected: missingOrDrifted,
+    driftFields: missingOrDrifted ? ['severity'] : [],
   };
 }
 
@@ -842,25 +843,55 @@ export type ParseCheckOutputResult =
   | { readonly ok: true; readonly findings: NormalizedFinding[]; readonly explicitPass: boolean }
   | { readonly ok: false; readonly reason: 'unparseable_output'; readonly detail: string };
 
+function stripQuotedAndFencedLines(rawText: string): string {
+  const lines = rawText.replace(/\r\n|\r/g, '\n').split('\n');
+  const kept: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^>/.test(trimmed)) continue;
+    kept.push(trimmed);
+  }
+  return kept.join('\n').trim();
+}
+
 function hasExplicitPassMarker(mode: 'plan-check' | 'code-review', rawText: string): boolean {
-  const text = rawText.replace(/\r\n|\r/g, '\n').trim();
-  if (!text) return false;
-  if (/\b(?:NOT\s+PASSED|NOT\s+CLEAN|FAILED|FAILING|BLOCKERS?\s+REMAIN|STILL\s+BROKEN|BUT\s+NOW\s+BROKEN|NO\s+LONGER\s+PASS)\b/i.test(text)) {
+  const cleaned = stripQuotedAndFencedLines(rawText);
+  if (!cleaned) return false;
+  if (
+    /\b(?:NOT\s+(?:YET\s+)?PASSED|NOT\s+(?:YET\s+)?CLEAN|NEVER\s+PASSED|FAILED|FAILING|BLOCKERS?\s+REMAIN|STILL\s+BROKEN|BUT\s+NOW|NO\s+LONGER|UNRESOLVED)\b/i.test(
+      cleaned,
+    ) ||
+    /(?:PASSED|CLEAN|LGTM)\s*\?/i.test(cleaned)
+  ) {
     return false;
   }
-  if (/^status:\s*(?:passed|clean)\s*$/im.test(text)) {
-    return true;
-  }
-  if (mode === 'plan-check') {
-    if (/^##\s*Result\s*\n+\s*(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES)\b/im.test(text)) {
+  const lines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !/^<!--.*-->$/.test(l));
+  if (lines.length === 0) return false;
+
+  const exactLineRe =
+    mode === 'plan-check'
+      ? /^(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES|status:\s*(?:passed|clean))\.?$/i
+      : /^(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM|status:\s*(?:clean|passed))\.?$/i;
+  const headingRe = mode === 'plan-check' ? /^##\s*Result\s*$/i : /^##\s*(?:Result|Summary)\s*$/i;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (exactLineRe.test(lines[i])) {
       return true;
     }
-    return /^(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES)\.?\s*$/im.test(text);
+    if (headingRe.test(lines[i]) && i + 1 < lines.length && exactLineRe.test(lines[i + 1])) {
+      return true;
+    }
   }
-  if (/^##\s*(?:Result|Summary)\s*\n+\s*(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\b/im.test(text)) {
-    return true;
-  }
-  return /^(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\.?\s*$/im.test(text);
+  return false;
 }
 
 /**

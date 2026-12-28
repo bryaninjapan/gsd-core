@@ -177,7 +177,7 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     assert.equal(restoreFromSnapshotDir(tmpDir, snapDir).ok, false);
   });
 
-  test('Phase 3 residual: baseline dirty file disappearance and public API signature detection', () => {
+  test('Phase 3 residual: baseline dirty file disappearance and public API signature detection', async () => {
     const { detectPublicApiChanges } = require('../gsd-core/bin/lib/dispatch-verify.cjs');
     // Baseline dirty file deleted in Round 2 must be detected directly (even within cap & allowedPaths) and restored
     fs.writeFileSync(path.join(tmpDir, 'README.md'), 'baseline dirty\n');
@@ -214,5 +214,13 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     const cjsApiCheck = detectPublicApiChanges(tmpDir, head, ['cjs-api.cjs'], []);
     assert.equal(cjsApiCheck.violated, true);
     assert.deepEqual(cjsApiCheck.unauthorizedApiFiles, ['cjs-api.cjs']);
+
+    // B3: Non-blocking async verify runner catches failure & passes success
+    const { runVerifyCommandsAsync } = require('../gsd-core/bin/lib/dispatch-verify.cjs');
+    const asyncPass = await runVerifyCommandsAsync(tmpDir, ['node -e "process.exit(0)"']);
+    assert.equal(asyncPass.passed, true);
+    const asyncFail = await runVerifyCommandsAsync(tmpDir, ['node -e "process.exit(3)"']);
+    assert.equal(asyncFail.passed, false);
+    assert.equal(asyncFail.findings.length, 1);
   });
 });

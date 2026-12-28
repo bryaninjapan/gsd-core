@@ -426,6 +426,14 @@ function retryFailedStep(state, targetStep) {
         failureReason: null,
     };
 }
+/**
+ * Evaluate a completed check round against closed-scope convergence & stall rules.
+ *
+ * Explicit Arbitration Policy (`LOOP-03` item 3 / `ARBITRATION-phase3-decided.md`):
+ * Even when `zeroWarning: true`, Round 2+ out-of-scope findings (including `critical`
+ * and `warning`) are routed to `backlogFindings` for post-loop tracking and do NOT
+ * block `CONVERGED` (gate & stall evaluate `inScope` findings only).
+ */
 function evaluateRound(state, rawFindings, opts = {}) {
     if (state.state !== 'EVALUATING') {
         throw new Error(`Cannot evaluateRound from state ${state.state}`);

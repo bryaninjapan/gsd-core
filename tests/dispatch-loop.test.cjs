@@ -367,15 +367,20 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     st = recordRevisionOutcome(st, { kind: 'revised' });
     assert.equal(st.retryCount, 0);
 
-    // Out-of-scope finding goes to backlogFindings without blocking CONVERGED (LOOP-03 item 3)
+    // Out-of-scope critical & warning findings under zeroWarning=true go to backlogFindings and allow CONVERGED (Arbitration B7/W6)
     st = recordCheckOutcome(st, { kind: 'ok', slug: 'opencode' });
     st = evaluateRound(
       st,
-      [makeFinding({ id: 'WR-88', severity: 'warning', preDowngradeSeverity: 'warning', evidenceFile: 'src/untouched.ts', evidenceLine: 1 })],
+      [
+        makeFinding({ id: 'CR-88', severity: 'critical', preDowngradeSeverity: 'critical', evidenceFile: 'src/untouched-crit.ts', evidenceLine: 1 }),
+        makeFinding({ id: 'WR-88', severity: 'warning', preDowngradeSeverity: 'warning', evidenceFile: 'src/untouched.ts', evidenceLine: 1 }),
+      ],
       { fixerDiffFiles: ['src/a.ts'] },
     );
     assert.equal(st.state, 'CONVERGED');
-    assert.equal(st.backlogFindings.length, 1);
+    assert.equal(st.activeFindings.length, 0);
+    assert.equal(st.backlogFindings.length, 2);
+    assert.equal(st.backlogFindings.some((b) => b.severity === 'critical'), true);
 
     // CAS stateSeq rejects stale write
     const seqPath = path.join(tmpDir, 'seq.json');

@@ -366,8 +366,11 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(confRes.state.state, 'CONFLICT');
     assert.match(fs.readFileSync(path.join(phaseDir, 'REVIEWS.md'), 'utf8'), /REVISION_CONFLICT/);
 
-    // 7. W2: Unknown config key in workflow.dispatch_loop fails closed
-    const { strictReadDispatchLoopConfig: strictCfg } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+    // 7. W2: Unknown config key and verify_timeout_ms > 600000 fail closed
+    const {
+      acquireControllerLock,
+      strictReadDispatchLoopConfig: strictCfg,
+    } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
     fs.writeFileSync(
       cfgPath,
       JSON.stringify({
@@ -378,5 +381,51 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     const unknownKeyRes = strictCfg(tmpDir);
     assert.equal(unknownKeyRes.ok, false);
     assert.match(unknownKeyRes.error, /Unknown config key/);
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, verify_timeout_ms: 9999999 } },
+      }),
+    );
+    const overMaxRes = strictCfg(tmpDir);
+    assert.equal(overMaxRes.ok, false);
+    assert.match(overMaxRes.error, /<= 600000/);
+
+    // 8. B3: Controller lock blocks contention, refreshes mtime via heartbeat only when token matches
+    const lockDir = path.join(tmpDir, '.planning', 'phases', '99-lock-test');
+    const lockFile = path.join(lockDir, 'DISPATCH-LOOP.lock');
+    let resolveFirstBeat;
+    let resolveStoppedBeat;
+    const firstBeat = new Promise((r) => {
+      resolveFirstBeat = r;
+    });
+    const stoppedBeat = new Promise((r) => {
+      resolveStoppedBeat = r;
+    });
+    let sawActive = false;
+    const releaseLock = acquireControllerLock(lockDir, 300_000, {
+      verifyTimeoutMs: 120_000,
+      heartbeatIntervalMs: 25,
+      onHeartbeat: (active) => {
+        if (active && !sawActive) {
+          sawActive = true;
+          resolveFirstBeat(true);
+        } else if (!active) {
+          resolveStoppedBeat(false);
+        }
+      },
+    });
+    assert.throws(() => acquireControllerLock(lockDir, 300_000), /holds lock/);
+    await firstBeat;
+
+    // Replace lock token -> old heartbeat must detect mismatch, emit active=false, and NOT unlink foreign lock
+    fs.writeFileSync(lockFile, '99999999:0:foreign-token\n');
+    const stoppedState = await stoppedBeat;
+    assert.equal(stoppedState, false);
+    releaseLock();
+    assert.equal(fs.existsSync(lockFile), true);
+    fs.unlinkSync(lockFile);
   });
 });
