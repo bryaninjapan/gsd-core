@@ -5577,6 +5577,84 @@ function resolveSpawnBinary(name, platform = process.platform, env = process.env
   return resolveExecutableBinary(name, { platform, env });
 }
 
+async function routeDispatchLoop({ args, cwd, raw, error }) {
+  const parsed = parseNamedArgsOrExit(args, specFor('dispatch-loop'), error);
+  const sub = args[1];
+  const nodePath = require('node:path');
+  const phaseArg = parsed.phase;
+  if (!phaseArg) {
+    error('dispatch-loop: --phase <N> is required');
+  }
+  const phasesRoot = nodePath.join(cwd, '.planning', 'phases');
+  let phaseDir = null;
+  if (fs.existsSync(phasesRoot)) {
+    const pad = String(phaseArg).padStart(2, '0');
+    const entries = fs.readdirSync(phasesRoot);
+    const match = entries.find((e) => e === phaseArg || e.startsWith(`${pad}-`) || e.startsWith(`${phaseArg}-`));
+    if (match) phaseDir = nodePath.join(phasesRoot, match);
+  }
+  if (!phaseDir) {
+    error(`dispatch-loop: phase directory not found for phase ${phaseArg}`);
+  }
+  const statePath = nodePath.join(phaseDir, 'DISPATCH-STATE.json');
+  const loopLib = require('./lib/dispatch-loop.cjs');
+  const laneLib = require('./lib/dispatch-lane.cjs');
+
+  if (sub === 'status') {
+    const state = loopLib.loadDispatchState(statePath);
+    output({ ok: true, found: state !== null, statePath, state }, raw);
+    return;
+  }
+
+  if (sub === 'resolve') {
+    const action = parsed.action;
+    const resolution = parsed.resolution || 'User resolved via CLI';
+    const current = loopLib.loadDispatchState(statePath);
+    if (!current) {
+      error(`dispatch-loop resolve: no DISPATCH-STATE.json at ${statePath}`);
+    }
+    let next;
+    if (action === 'conflict') {
+      next = loopLib.resolveConflict(current, resolution);
+      const slotRel = parsed.slot || 'REVIEWS.md';
+      const slotPath = nodePath.resolve(phaseDir, slotRel);
+      if (fs.existsSync(slotPath)) {
+        const md = fs.readFileSync(slotPath, 'utf8');
+        const updatedMd = md.replace(/^([ \t]*)- \[ \] REVISION_CONFLICT\b/gm, '$1- [x] REVISION_CONFLICT');
+        if (updatedMd !== md) fs.writeFileSync(slotPath, updatedMd, 'utf8');
+      }
+    } else if (action === 'proceed' || action === 'adjust') {
+      next = loopLib.resolveEscalation(current, action, resolution);
+    } else {
+      error('dispatch-loop resolve: --action <proceed|adjust|conflict> is required');
+    }
+    loopLib.saveDispatchState(statePath, next);
+    output({ ok: true, state: next }, raw);
+    return;
+  }
+
+  if (sub === 'run') {
+    const kind = parsed.kind || 'plan';
+    if (kind !== 'plan' && kind !== 'code') {
+      error(`dispatch-loop run: invalid --kind "${kind}" (expected plan|code)`);
+    }
+    const autoMode = parsed.auto === true;
+    const res = await laneLib.runDispatchLoopController({
+      repoRoot: cwd,
+      phaseDir,
+      mode: kind === 'plan' ? 'plan-check' : 'code-review',
+      autoMode,
+    });
+    if (res.error) {
+      error(res.error);
+    }
+    output(res, raw);
+    return;
+  }
+
+  error('Usage: gsd-tools dispatch-loop <run|status|resolve> --phase <N> [options]');
+}
+
 const HOST_COMMAND_ROUTERS = {
   // Each entry wraps its `route*Command` router so it receives the module-scope
   // lib the old `case` arm passed, plus the per-dispatch context
@@ -5609,6 +5687,7 @@ const HOST_COMMAND_ROUTERS = {
   'config-set': routeConfigSet,
   'config-set-model-profile': routeConfigSetModelProfile,
   'config-get': routeConfigGet,
+  'dispatch-loop': routeDispatchLoop,
   // Phase-effort estimation (#2630, ADR-2629). A PAIR of verbs, so leaves
   // rather than a family — ADR-2346 promotes to a family only at >=3.
   'estimate-check': ({ args, cwd, raw, ctx }) => estimateCli.cmdEstimateCheck(ctx, args.slice(1), raw),
@@ -5821,7 +5900,7 @@ function refuseAsyncInSyncCall(command, isAsync) {
 // their subcommands. A command listed here is refused by runCliSync before
 // its router runs. The parity suite fails when a command that returned a
 // promise is missing from this list.
-const MAYBE_ASYNC_HOST_COMMANDS = new Set(['capability']);
+const MAYBE_ASYNC_HOST_COMMANDS = new Set(['capability', 'dispatch-loop']);
 
 function isAsyncHostCommand(command) {
   return MAYBE_ASYNC_HOST_COMMANDS.has(command) || isAsyncFunction(HOST_COMMAND_ROUTERS[command]);
@@ -6065,7 +6144,7 @@ const TOP_LEVEL_USAGE = 'Usage: gsd-tools <command> [args] [--raw] [--pick <fiel
   'generate-dev-preferences, generate-slug, graphify, history-digest, ingest-docs, init, intel, lane-evidence-clear, lane-evidence-persist, lane-evidence-read, ' +
   'capability, classify-confidence, git, learnings, list-seeds, list-todos, loop, milestone, package-legitimacy, phase, phase-plan-index, phases, planning, profile-questionnaire, ' +
   'profile-sample, progress, project-instruction-file, prompt-budget, quick-batch, quick-tasks-append, quick-tasks-migrate, requirements, research-plan, research-store, resolve-granularity, resolve-model, restore-custom-files, roadmap, runtime-identity, scaffold, smart-entry, state, ' +
-  'config-set-model-profile, dispatch-capacity, dispatch-isolation, dispatch-should-flatten, inspect-dispatch-isolation, record-dispatch-isolation, estimate-calibrate, estimate-calibration, estimate-check, resolve-agent, resolve-dispatch-type, ' +
+  'config-set-model-profile, dispatch-capacity, dispatch-isolation, dispatch-loop, dispatch-should-flatten, inspect-dispatch-isolation, record-dispatch-isolation, estimate-calibrate, estimate-calibration, estimate-check, resolve-agent, resolve-dispatch-type, ' +
   'resolve-execution, review, review-lane, review-scope, select-revert-commits, skill-manifest, skills-root, stamp-codebase-map, state-snapshot, stats, summary-extract, teams-status, todo, uat, update-context, verification, websearch, windows, ' +
   'task, template, user-story, validate, verify, verify-path-exists, verify-summary, eval, workstream, worktree\n\n' +
   'Global flags:\n' +

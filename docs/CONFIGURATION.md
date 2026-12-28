@@ -468,6 +468,16 @@ All workflow toggles follow the **absent = enabled** pattern. If a key is missin
 | `workflow.plan_check` | boolean | `true` | Plan verification loop (up to 3 iterations) |
 | `workflow.verifier` | boolean | `true` | Post-execution verification against phase goals |
 | `workflow.auto_advance` | boolean | `false` | Auto-chain discuss → plan → execute without stopping |
+| `workflow.dispatch_loop` | object | `{}` | Deterministic external-agent dispatch loop configuration namespace |
+| `workflow.dispatch_loop.enabled` | boolean | `false` | Enable deterministic external-agent `plan-check ↔ revise` and `code-review ↔ code-fixer` dispatch loop |
+| `workflow.dispatch_loop.zero_warning` | boolean | `false` | Reject open `WARNING`/`warning` items and disable explain-skip in `dispatch_loop` |
+| `workflow.dispatch_loop.max_rounds` | number | `3` | Maximum revision/fix rounds before cap escalation |
+| `workflow.dispatch_loop.max_fixer_files` | number | `5` | Maximum files `code-fixer` may touch per round |
+| `workflow.dispatch_loop.max_total_retries` | number | `2` | Unified per-round retry cap across lane failures and loop retries |
+| `workflow.dispatch_loop.verify_commands` | string[] | `[]` | Deterministic build/typecheck/lint/test commands run before LLM review |
+| `workflow.dispatch_loop.verify_timeout_ms` | number | `120000` | Per-command timeout for `verify_commands` (ms) |
+| `workflow.dispatch_loop.allow_empty_verify` | boolean | `false` | Explicitly allow empty `verify_commands` (fails closed by default when `dispatch_loop.enabled: true`) |
+| `workflow.dispatch_loop.idle_timeout_ms` | number | `90000` | Idle-output watchdog timeout for external OpenCode processes (ms) |
 | `workflow.nyquist_validation` | boolean | `true` | Test coverage mapping during plan-phase research |
 | `workflow.ui_phase` | boolean | `true` | Generate UI design contracts for frontend phases |
 | `workflow.ui_safety_gate` | boolean | `true` | Prompt to run /gsd-ui-phase for frontend phases during plan-phase |

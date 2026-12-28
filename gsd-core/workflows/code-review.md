@@ -125,6 +125,12 @@ Code review skipped (code-review capability inactive)
 Exit workflow.
 
 Default is active (`workflow.code_review` schema default is `true`) — only skip when explicitly disabled. This check runs AFTER phase validation so invalid phase errors are shown first.
+
+**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Check `workflow.dispatch_loop.enabled`:
+```bash
+: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "false")
+```
+When `"true"`, invoke `dispatch-loop run` (`--kind code`, appending `--auto` when active, forwarding `${GSD_WS:+--ws=${GSD_WS##* }}`) and present the resulting `DISPATCH-STATE.json` summary (`CONVERGED` / `ESCALATED` / `CONFLICT`), resolving escalations via `dispatch-loop resolve`. When `"false"` (default), continue with the standard flow below.
 </step>
 
 <step name="compute_file_scope">

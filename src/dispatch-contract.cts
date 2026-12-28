@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import scanPhasePlans from './plan-scan.cjs';
 import type { FixScope, IdSeed, OpenFinding } from './review-history.cjs';
 import {
   checkReviewIds,
@@ -194,30 +195,71 @@ export function buildFindingAliasKey(
   return plan && prop ? `plan:${plan}:${dim}:${prop}` : null;
 }
 
+const SEVERITY_RANK: Readonly<Record<CanonicalSeverity, number>> = {
+  critical: 3,
+  warning: 2,
+  info: 1,
+};
+
+function mergeFindingMaxSeverity(
+  existing: NormalizedFinding,
+  incoming: NormalizedFinding,
+): NormalizedFinding {
+  const maxPre =
+    SEVERITY_RANK[incoming.preDowngradeSeverity] > SEVERITY_RANK[existing.preDowngradeSeverity]
+      ? incoming.preDowngradeSeverity
+      : existing.preDowngradeSeverity;
+  const maxSev =
+    SEVERITY_RANK[incoming.severity] > SEVERITY_RANK[existing.severity]
+      ? incoming.severity
+      : existing.severity;
+  if (maxPre === existing.preDowngradeSeverity && maxSev === existing.severity) {
+    return existing;
+  }
+  return {
+    ...existing,
+    severity: maxSev,
+    preDowngradeSeverity: maxPre,
+  };
+}
+
 /**
  * Deduplicate raw findings against `review-history.cts` ledger findings.
- * Ledger disposition and status win when both formats represent the same issue.
+ * Ledger disposition and status win when both formats represent the same issue,
+ * while merging duplicate IDs with severity-max (`critical > warning > info`).
  */
 export function deduplicateCrossFormatFindings(
   rawFindings: readonly NormalizedFinding[],
   ledgerFindings: readonly NormalizedFinding[],
 ): NormalizedFinding[] {
-  const result: NormalizedFinding[] = [...ledgerFindings];
-  const seenIds = new Set<string>();
+  const result: NormalizedFinding[] = [];
+  const indexById = new Map<string, number>();
   const seenAliases = new Set<string>();
-  for (const f of ledgerFindings) {
-    if (f.id) seenIds.add(f.id);
+  const pushOrMerge = (f: NormalizedFinding): void => {
+    if (f.id && indexById.has(f.id)) {
+      const idx = indexById.get(f.id)!;
+      result[idx] = mergeFindingMaxSeverity(result[idx], f);
+      return;
+    }
+    const idx = result.length;
+    result.push(f);
+    if (f.id) indexById.set(f.id, idx);
     const alias = buildFindingAliasKey(f);
     if (alias) seenAliases.add(alias);
+  };
+  for (const f of ledgerFindings) {
+    pushOrMerge(f);
   }
   const isCanonicalReviewId = (id: string): boolean => /^(?:CR|BL|WR|IN)-\d+$/.test(id);
   for (const raw of rawFindings) {
-    if (raw.id && seenIds.has(raw.id)) continue;
+    if (raw.id && indexById.has(raw.id)) {
+      const idx = indexById.get(raw.id)!;
+      result[idx] = mergeFindingMaxSeverity(result[idx], raw);
+      continue;
+    }
     const alias = buildFindingAliasKey(raw);
     if (!isCanonicalReviewId(raw.id) && alias && seenAliases.has(alias)) continue;
-    if (raw.id) seenIds.add(raw.id);
-    if (alias) seenAliases.add(alias);
-    result.push(raw);
+    pushOrMerge(raw);
   }
   return result;
 }
@@ -621,17 +663,10 @@ function verifyPlanFindingEvidence(
   }
   if (!ctx.phaseDir) return null;
 
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(ctx.phaseDir);
-  } catch {
-    return 'phaseDir unreadable';
-  }
-
-  const planFiles = entries.filter((name) => name.endsWith('-PLAN.md'));
+  const planFiles = scanPhasePlans(ctx.phaseDir).planFiles;
   const targetPlan = finding.plan;
   const matchingPlanFile = planFiles.find(
-    (name) => name === `${targetPlan}-PLAN.md` || name === targetPlan,
+    (name: string) => name === `${targetPlan}-PLAN.md` || name === targetPlan,
   );
   if (!matchingPlanFile) {
     return `cited plan does not exist on disk: ${targetPlan}`;
@@ -672,9 +707,19 @@ export function verifyFindingEvidence(
 
   if (failureReason === null) {
     const isChecked = finding.sourceKind === 'code' ? hasCodeCtx : hasPlanCtx;
+    if (!isChecked) {
+      const uncheckedDowngraded = downgradeOneLevel(finding.preDowngradeSeverity);
+      return {
+        ...finding,
+        severity: uncheckedDowngraded,
+        downgraded: uncheckedDowngraded !== finding.preDowngradeSeverity,
+        downgradeReason: 'evidence unchecked (no repository/phase verification context)',
+        evidenceStatus: 'unchecked',
+      };
+    }
     return {
       ...finding,
-      evidenceStatus: isChecked ? 'verified' : 'unchecked',
+      evidenceStatus: 'verified',
     };
   }
 
@@ -686,4 +731,87 @@ export function verifyFindingEvidence(
     downgradeReason: failureReason,
     evidenceStatus: downgradedSeverity !== finding.preDowngradeSeverity ? 'downgraded' : 'verified',
   };
+}
+
+/**
+ * Parse `plan-phase` checker `## Issues` YAML/structured markdown blocks into `NormalizedFinding[]`.
+ */
+export function parsePlanIssuesToFindings(markdownText: string): NormalizedFinding[] {
+  const normalized = markdownText.replace(/\r\n|\r/g, '\n');
+  const lines = normalized.split('\n');
+  const out: NormalizedFinding[] = [];
+  let inIssues = false;
+  let current: Record<string, string> | null = null;
+  let idx = 0;
+
+  const flush = (): void => {
+    if (!current) return;
+    idx += 1;
+    const rawSev = (current.severity ?? current.level ?? 'WARNING').toUpperCase();
+    const prefix = rawSev === 'BLOCKER' ? 'BL' : rawSev === 'INFO' ? 'IN' : 'WR';
+    const norm = normalizeSeverity(rawSev, prefix);
+    const severity: CanonicalSeverity = norm.severity ?? 'warning';
+    const id = current.id || `${prefix}-PLAN-${idx}`;
+    const desc = current.description || current.issue || current.title || '';
+    if (!desc.trim()) {
+      current = null;
+      return;
+    }
+    out.push({
+      id,
+      sourceKind: 'plan',
+      severity,
+      preDowngradeSeverity: severity,
+      downgraded: false,
+      dimension: current.dimension || 'plan-check',
+      ...(current.plan ? { plan: current.plan } : {}),
+      ...(current.task ? { task: current.task } : {}),
+      ...(current.required_property ? { requiredProperty: current.required_property } : {}),
+      ...(current.title ? { title: current.title } : {}),
+      description: desc,
+      recurrence: 1,
+      disposition: 'open',
+      driftDetected: norm.drifted,
+      driftFields: [],
+    });
+    current = null;
+  };
+
+  for (const line of lines) {
+    if (/^##[ \t]+Issues\b/i.test(line)) {
+      inIssues = true;
+      continue;
+    }
+    if (inIssues && /^##[ \t]+/.test(line)) {
+      flush();
+      inIssues = false;
+      continue;
+    }
+    if (!inIssues) continue;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('```')) continue;
+    if (/^-\s+/.test(trimmed)) {
+      const rest = trimmed.replace(/^-\s+/, '');
+      const kv = /^([a-zA-Z_]+)\s*:\s*(.*)$/.exec(rest);
+      if (kv) {
+        flush();
+        current = { [kv[1].toLowerCase()]: kv[2].replace(/^["']|["']$/g, '').trim() };
+        continue;
+      }
+      const bracketed = /^\[(BLOCKER|WARNING|INFO)\]\s*(.*)$/i.exec(rest);
+      if (bracketed) {
+        flush();
+        current = { severity: bracketed[1].toUpperCase(), description: bracketed[2].trim() };
+        continue;
+      }
+    }
+    if (current) {
+      const kv = /^([a-zA-Z_]+)\s*:\s*(.*)$/.exec(trimmed);
+      if (kv) {
+        current[kv[1].toLowerCase()] = kv[2].replace(/^["']|["']$/g, '').trim();
+      }
+    }
+  }
+  flush();
+  return out;
 }

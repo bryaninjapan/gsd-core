@@ -54,6 +54,12 @@ if ! [[ "$PADDED_PHASE" =~ ^[0-9]+[A-Z]?(\.[0-9]+)*$ ]]; then
 fi
 ```
 
+**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Check `workflow.dispatch_loop.enabled`:
+```bash
+: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "false")
+```
+When `"true"`, invoke `dispatch-loop run` (`--kind code`, appending `--auto` if active, forwarding `${GSD_WS:+--ws=${GSD_WS##* }}`) and present the resulting `DISPATCH-STATE.json` summary (`CONVERGED` / `ESCALATED` / `CONFLICT`), resolving escalations via `dispatch-loop resolve`. When `"false"` (default), continue with the standard flow below.
+
 **Phase validation (before config gate):** `REVIEW_PATH` is not known yet, so this exit has no
 lane evidence to remove.
 If `phase_found` is false, report error and exit:

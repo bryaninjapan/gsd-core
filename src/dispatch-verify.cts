@@ -377,20 +377,23 @@ export function auditWriteRoleRound(guard: WriteRoleGuard): WriteRoleAuditResult
     violations.push(`Protected planning files modified: ${snapAudit.modifiedPaths.join(', ')}`);
   }
 
-  const diffRes = execGit(['diff', '--name-only', guard.gitBefore], {
+  const diffRes = spawnSync('git', ['diff', '--name-only', '-z', guard.gitBefore], {
     cwd: guard.repoRoot,
+    env: readOnlyGitEnv(),
+    encoding: 'utf8',
     timeout: 10_000,
+    maxBuffer: 4 * 1024 * 1024,
   });
-  if (diffRes.exitCode !== 0) {
-    violations.push(`git diff failed: ${diffRes.stderr.trim()}`);
+  const diffExitCode = diffRes.status ?? (diffRes.error ? 1 : 0);
+  if (diffExitCode !== 0) {
+    violations.push(`git diff failed: ${(diffRes.stderr ?? '').trim()}`);
   }
   const committedOrStaged =
-    diffRes.exitCode === 0
-      ? diffRes.stdout
-          .replace(/\r\n|\r/g, '\n')
-          .split('\n')
-          .map((s) => s.trim().replace(/\\/g, '/'))
+    diffExitCode === 0
+      ? (diffRes.stdout ?? '')
+          .split('\0')
           .filter(Boolean)
+          .map((s) => normalizeRepoRelPath(s))
       : [];
 
   const statusRes = execGitPorcelainZ(guard.repoRoot);
@@ -460,14 +463,20 @@ export function auditWriteRoleRound(guard: WriteRoleGuard): WriteRoleAuditResult
         }
       }
     }
+    try {
+      // Always restore protected snapshots and baseline changes even if reset/clean partially failed
+      auditAndRestoreProtectedSnapshots(guard.repoRoot, guard.snapshots);
+      auditAndRestoreProtectedSnapshots(guard.repoRoot, guard.baselineSnapshots);
+    } catch (restoreErr) {
+      violations.push(
+        `Snapshot restore failed: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+      );
+    }
     if (resetRes.exitCode !== 0 || cleanRes.exitCode !== 0) {
       violations.push(
         `Revert failed (reset=${resetRes.exitCode ?? 'err'}, clean=${cleanRes.exitCode ?? 'err'})`,
       );
     } else {
-      // Restore protected snapshots (in case any were tracked) and Round 1+ approved baseline changes
-      auditAndRestoreProtectedSnapshots(guard.repoRoot, guard.snapshots);
-      auditAndRestoreProtectedSnapshots(guard.repoRoot, guard.baselineSnapshots);
       reverted = true;
     }
   }
@@ -478,6 +487,75 @@ export function auditWriteRoleRound(guard: WriteRoleGuard): WriteRoleAuditResult
     violations,
     touchedFiles,
     untrackedFiles: porcelain.untracked,
+  };
+}
+
+/** Force-revert working tree to `guard.gitBefore` and restore protected + baseline snapshots. */
+export function revertWriteRoleGuard(guard: WriteRoleGuard): boolean {
+  const statusRes = execGitPorcelainZ(guard.repoRoot);
+  const untracked = statusRes.exitCode === 0 ? parsePorcelainZPaths(statusRes.stdout).untracked : [];
+  const resetRes = execGit(['reset', '--hard', guard.gitBefore], {
+    cwd: guard.repoRoot,
+    timeout: 15_000,
+  });
+  const cleanRes = execGit(['clean', '-fd'], {
+    cwd: guard.repoRoot,
+    timeout: 15_000,
+  });
+  for (const rel of untracked) {
+    const safePath = tryWithinRoot(rel, guard.repoRoot, PathAcceptance.RelativeOnly);
+    if (safePath !== null && fs.existsSync(safePath)) {
+      try {
+        fs.unlinkSync(safePath);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  try {
+    auditAndRestoreProtectedSnapshots(guard.repoRoot, guard.snapshots);
+    auditAndRestoreProtectedSnapshots(guard.repoRoot, guard.baselineSnapshots);
+  } catch {
+    return false;
+  }
+  return resetRes.exitCode === 0 && cleanRes.exitCode === 0;
+}
+
+/**
+ * Detect unrequested `export` signature changes in `.cts`/`.ts` files outside `allowedApiFiles`
+ * (where `allowedApiFiles` is derived solely from open `critical` findings targeting those files).
+ */
+export function detectPublicApiChanges(
+  repoRoot: string,
+  gitBefore: string,
+  diffFiles: readonly string[],
+  allowedApiFiles: readonly string[],
+): { readonly violated: boolean; readonly unauthorizedApiFiles: readonly string[] } {
+  const allowedSet = new Set(allowedApiFiles.map((p) => comparableRelPath(p)));
+  const unauthorizedApiFiles: string[] = [];
+  for (const rel of diffFiles) {
+    const norm = normalizeRepoRelPath(rel);
+    if (!/\.(?:cts|mts|ts)$/.test(norm)) continue;
+    if (allowedSet.has(comparableRelPath(norm))) continue;
+    const diff = spawnSync('git', ['diff', '-U0', gitBefore, '--', norm], {
+      cwd: repoRoot,
+      env: readOnlyGitEnv(),
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if ((diff.status ?? 1) !== 0) continue;
+    const lines = (diff.stdout ?? '').split(/\r?\n/);
+    const hasExportChange = lines.some((line) =>
+      /^[+-]\s*export\s+(?:default\b|\*|\{|(?:async\s+)?(?:function|class|interface|type|const|let|enum)\b)/.test(line),
+    );
+    if (hasExportChange) {
+      unauthorizedApiFiles.push(norm);
+    }
+  }
+  return {
+    violated: unauthorizedApiFiles.length > 0,
+    unauthorizedApiFiles,
   };
 }
 

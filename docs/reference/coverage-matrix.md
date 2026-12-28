@@ -11,8 +11,8 @@ In the tables, **Documented in** is the first documenting section, **Type** is t
 | Surface | Items | Documented | Fully documented | Missing items | Missing options |
 |---------|------:|-----------:|-----------------:|--------------:|----------------:|
 | [Slash commands](#slash-commands) | 73 | 73 | 73 | 0 | 0 |
-| [`gsd-tools` verbs](#gsd-tools-verbs) | 307 | 307 | 307 | 0 | 0 |
-| [Config keys](#config-keys) | 133 | 133 | 133 | 0 | 0 |
+| [`gsd-tools` verbs](#gsd-tools-verbs) | 308 | 308 | 308 | 0 | 0 |
+| [Config keys](#config-keys) | 143 | 143 | 143 | 0 | 0 |
 | [Agents](#agents) | 36 | 36 | 36 | 0 | 0 |
 | [Hooks](#hooks) | 33 | 33 | 33 | 0 | 0 |
 | [Templates](#templates) | 39 | 39 | 39 | 0 | 0 |
@@ -165,6 +165,7 @@ In the tables, **Documented in** is the first documenting section, **Type** is t
 | `detect-custom-files` | [CLI-TOOLS.md#update-backup-and-restore](../CLI-TOOLS.md#update-backup-and-restore) | Reference | 1/1 | — |
 | `dispatch-capacity` | [CLI-TOOLS.md#dispatch](../CLI-TOOLS.md#dispatch) | Reference | 1/1 | — |
 | `dispatch-isolation` | [CLI-TOOLS.md#executor-routing-and-dispatch-identity](../CLI-TOOLS.md#executor-routing-and-dispatch-identity) | Reference | 8/8 | — |
+| `dispatch-loop` | [CLI-TOOLS.md#executor-routing-and-dispatch-identity](../CLI-TOOLS.md#executor-routing-and-dispatch-identity) | Reference | 8/8 | — |
 | `dispatch-should-flatten` | [CLI-TOOLS.md#dispatch](../CLI-TOOLS.md#dispatch) | Reference | 1/1 | — |
 | `docs-init` | [CLI-TOOLS.md#planning-estimates-and-project-checks](../CLI-TOOLS.md#planning-estimates-and-project-checks) | Reference | n/a | — |
 | `drift-guard.authority` | [CLI-TOOLS.md#drift-guard-authority](../CLI-TOOLS.md#drift-guard-authority) | Reference | n/a | — |
@@ -533,6 +534,16 @@ In the tables, **Documented in** is the first documenting section, **Type** is t
 | `workflow.cross_ai_timeout` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
 | `workflow.cross_runtime_execution` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
 | `workflow.discuss_mode` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.allow_empty_verify` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.enabled` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.idle_timeout_ms` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.max_fixer_files` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.max_rounds` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.max_total_retries` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.verify_commands` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.verify_timeout_ms` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
+| `workflow.dispatch_loop.zero_warning` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
 | `workflow.human_verify_mode` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
 | `workflow.inline_plan_threshold` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |
 | `workflow.max_discuss_passes` | [CONFIGURATION.md#workflow-toggles](../CONFIGURATION.md#workflow-toggles) (table) | Reference | 3/3 | — |

@@ -255,7 +255,9 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     const uncheckedCode = verifyFindingEvidence(
       makeFinding({ description: 'src/auth.ts:2 missing check', evidenceFile: 'src/auth.ts', evidenceLine: 2 }),
     );
-    assert.equal(uncheckedCode.downgraded, false);
+    assert.equal(uncheckedCode.downgraded, true);
+    assert.equal(uncheckedCode.severity, 'warning');
+    assert.equal(uncheckedCode.preDowngradeSeverity, 'critical');
     assert.equal(uncheckedCode.evidenceStatus, 'unchecked');
 
     const outOfRangeCode = verifyFindingEvidence(
@@ -350,5 +352,41 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     assert.equal(fabricatedPlan.downgraded, true);
     assert.equal(fabricatedPlan.severity, 'warning');
     assert.equal(fabricatedPlan.preDowngradeSeverity, 'critical');
+  });
+
+  test('Phase 3 residual: severity-max dedup, unchecked downgrade, and ## Issues YAML parsing', () => {
+    const {
+      deduplicateCrossFormatFindings,
+      verifyFindingEvidence,
+      parsePlanIssuesToFindings,
+    } = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+
+    const ledgerWarn = makeFinding({ id: 'CR-50', severity: 'warning', preDowngradeSeverity: 'warning' });
+    const rawCrit = makeFinding({ id: 'CR-50', severity: 'critical', preDowngradeSeverity: 'critical' });
+    const merged = deduplicateCrossFormatFindings([rawCrit], [ledgerWarn]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].severity, 'critical');
+    assert.equal(merged[0].preDowngradeSeverity, 'critical');
+
+    const unchecked = verifyFindingEvidence(
+      makeFinding({ id: 'CR-51', severity: 'critical', preDowngradeSeverity: 'critical', description: 'src/a.ts:1 bug' }),
+      {},
+    );
+    assert.equal(unchecked.evidenceStatus, 'unchecked');
+    assert.equal(unchecked.downgraded, true);
+    assert.equal(unchecked.severity, 'warning');
+    assert.equal(unchecked.preDowngradeSeverity, 'critical');
+
+    const parsedPlan = parsePlanIssuesToFindings([
+      '## Issues',
+      '- severity: BLOCKER',
+      '  plan: 03-01',
+      '  task: Task 1',
+      '  required_property: Read-only spike',
+      '  description: Missing probe',
+    ].join('\n'));
+    assert.equal(parsedPlan.length, 1);
+    assert.equal(parsedPlan[0].severity, 'critical');
+    assert.equal(parsedPlan[0].plan, '03-01');
   });
 });

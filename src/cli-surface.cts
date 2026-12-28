@@ -293,6 +293,11 @@ const DECLARED_VERBS: Record<string, VerbSpec> = {
   'resolve-package-manager': { positionals: 2 },
 
   // ─── dispatch ──────────────────────────────────────────────────────────────
+  'dispatch-loop': {
+    positionals: 2,
+    valueFlags: ['action', 'kind', 'phase', 'resolution', 'slot'],
+    booleanFlags: ['auto', 'json', 'raw'],
+  },
   'dispatch-should-flatten': { positionals: 1, booleanFlags: JSON_FLAG },
   // `--renew-held <ms>` carries a held answer's `decidedAt` (#4904). `plan` reads '' when bare,
   // because the #4222 base check treats any `--plan`, empty or not, as a plan-scoped write.
@@ -1332,7 +1337,7 @@ export const WORKSTREAM_DEPENDENT: readonly string[] = deepFreeze([
   'check.verify-failure-directions', 'check.verify-schema-drift', 'claude-orchestration.detect-backend',
   'claude-orchestration.emit-workflow', 'claude-orchestration.resolve-wave-dispatch', 'commit', 'commit-to-subrepo',
   'config-ensure-section', 'config-get', 'config-new-project', 'config-path', 'config-set',
-  'config-set-model-profile', 'dispatch-capacity', 'dispatch-isolation', 'dispatch-should-flatten', 'docs-init',
+  'config-set-model-profile', 'dispatch-capacity', 'dispatch-isolation', 'dispatch-loop', 'dispatch-should-flatten', 'docs-init',
   'drift-guard.authority', 'drift-guard.phase-status', 'drift-guard.severity', 'effort.sync', 'estimate-calibrate',
   'estimate-calibration', 'estimate-check', 'find-phase', 'gap-analysis', 'generate-claude-md',
   'generate-claude-profile', 'generate-dev-preferences', 'git.base-branch', 'graphify.build', 'graphify.diff',

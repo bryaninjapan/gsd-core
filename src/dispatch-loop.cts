@@ -67,6 +67,8 @@ export interface DispatchLoopState {
   readonly escalationReason: string | null;
   readonly failureReason: string | null;
   readonly failedStep: 'CHECKING' | 'REVISING' | null;
+  readonly verifySkipped?: boolean;
+  readonly expectedDirtyFiles?: readonly string[];
 }
 
 export interface ClosedScopeFilterResult {
@@ -153,6 +155,7 @@ export function loadDispatchState(stateFilePath: string): DispatchLoopState | nu
       parsed.maxTotalRetries >= 0 &&
       typeof parsed.conflictCount === 'number' &&
       parsed.conflictCount >= 0 &&
+      (parsed.failedStep === null || parsed.failedStep === 'CHECKING' || parsed.failedStep === 'REVISING') &&
       typeof parsed.recurrenceMap === 'object' &&
       parsed.recurrenceMap !== null &&
       Array.isArray(parsed.openFindingIds) &&
@@ -172,9 +175,46 @@ export function loadDispatchState(stateFilePath: string): DispatchLoopState | nu
 export function saveDispatchState(stateFilePath: string, state: DispatchLoopState): void {
   const dir = path.dirname(stateFilePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${stateFilePath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-  retryRenameSync(tmpPath, stateFilePath);
+  const lockPath = `${stateFilePath}.lock`;
+  let lockFd: number | null = null;
+  const deadline = Date.now() + 2000;
+  while (lockFd === null) {
+    try {
+      lockFd = fs.openSync(lockPath, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        const until = Date.now() + 10;
+        while (Date.now() < until) {
+          /* bounded spin wait */
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  const tmpPath = `${stateFilePath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    retryRenameSync(tmpPath, stateFilePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw err;
+  } finally {
+    try {
+      fs.closeSync(lockFd);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /**
@@ -559,6 +599,7 @@ export function recordRevisionOutcome(
     ...state,
     state: 'CHECKING',
     iteration: state.iteration + 1,
+    retryCount: 0,
     previousConflictProperty: null,
     pendingConflict: null,
   };

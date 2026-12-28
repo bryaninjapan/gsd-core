@@ -176,4 +176,34 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     fs.writeFileSync(manifestPath, JSON.stringify(nullHashManifest));
     assert.equal(restoreFromSnapshotDir(tmpDir, snapDir).ok, false);
   });
+
+  test('Phase 3 residual: baseline dirty file disappearance and public API signature detection', () => {
+    const { detectPublicApiChanges } = require('../gsd-core/bin/lib/dispatch-verify.cjs');
+    // Baseline dirty file deleted in Round 2 must be detected and restored on violation
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'baseline dirty\n');
+    const g = prepareWriteRoleGuard(tmpDir, {
+      maxFixerFiles: 1,
+      allowedPaths: ['README.md', 'api.ts'],
+      expectedDirtyFiles: ['README.md'],
+    });
+    assert.equal(g.ok, true, g.error);
+    fs.unlinkSync(path.join(tmpDir, 'README.md'));
+    fs.writeFileSync(path.join(tmpDir, 'extra.ts'), 'exceed cap\n');
+    const a = auditWriteRoleRound(g.guard);
+    assert.equal(a.ok, false);
+    assert.equal(a.reverted, true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'README.md')), true);
+
+    // Public API export change detection
+    fs.writeFileSync(path.join(tmpDir, 'api.ts'), 'export function foo(a: string): void {}\n');
+    assert.equal(execGit(['add', 'api.ts'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'add api'], { cwd: tmpDir }).exitCode, 0);
+    const head = execGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).stdout.trim();
+    fs.writeFileSync(path.join(tmpDir, 'api.ts'), 'export function foo(a: string, b: number): void {}\n');
+    const apiCheck = detectPublicApiChanges(tmpDir, head, ['api.ts'], []);
+    assert.equal(apiCheck.violated, true);
+    assert.deepEqual(apiCheck.unauthorizedApiFiles, ['api.ts']);
+    const allowedApiCheck = detectPublicApiChanges(tmpDir, head, ['api.ts'], ['api.ts']);
+    assert.equal(allowedApiCheck.violated, false);
+  });
 });

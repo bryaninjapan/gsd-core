@@ -1150,6 +1150,24 @@
       ]
     },
     {
+      "verb": "dispatch-loop",
+      "aliases": [],
+      "positionals": 2,
+      "flags": {
+        "action": "value",
+        "auto": "boolean",
+        "json": "boolean",
+        "kind": "value",
+        "phase": "value",
+        "raw": "boolean",
+        "resolution": "value",
+        "slot": "value"
+      },
+      "required": [],
+      "needs": [],
+      "workstreamScoped": true
+    },
+    {
       "verb": "dispatch-should-flatten",
       "aliases": [],
       "positionals": 1,

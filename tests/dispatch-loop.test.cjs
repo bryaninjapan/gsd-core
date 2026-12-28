@@ -333,5 +333,11 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     // 02-1 must NOT match 02-10-PLAN.md -> routed to backlog -> 0 in-scope -> CONVERGED
     assert.equal(pl.backlogFindings.length, 1);
     assert.equal(pl.state, 'CONVERGED');
+
+    // Invalid failedStep in persisted state must be rejected on load
+    const nodeFs = require('node:fs');
+    const statePath = path.join(tmpDir, 'bad-failedstep-state.json');
+    nodeFs.writeFileSync(statePath, JSON.stringify({ ...pl, failedStep: 'BOGUS' }));
+    assert.equal(loadDispatchState(statePath), null);
   });
 });

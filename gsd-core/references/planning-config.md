@@ -306,6 +306,15 @@ Stored under the `workflow.*` namespace in config.json (e.g., `"workflow": { "re
 | `workflow.nyquist_validation` | boolean | `true` | `true`, `false` | Enable Nyquist-inspired validation gates |
 | `workflow.auto_prune_state` | boolean | `false` | `true`, `false` | Automatically prune old STATE.md entries on phase completion (keeps 3 most recent phases) |
 | `workflow.auto_advance` | boolean | `false` | `true`, `false` | Auto-advance to next phase after completion |
+| `workflow.dispatch_loop.enabled` | boolean | `false` | `true`, `false` | Enable deterministic external-agent `plan-check ↔ revise` and `code-review ↔ code-fixer` dispatch loop |
+| `workflow.dispatch_loop.zero_warning` | boolean | `false` | `true`, `false` | Reject open `WARNING`/`warning` items and disable explain-skip in `dispatch_loop` |
+| `workflow.dispatch_loop.max_rounds` | number | `3` | Positive integer | Maximum revision/fix rounds before cap escalation |
+| `workflow.dispatch_loop.max_fixer_files` | number | `5` | Positive integer | Maximum files `code-fixer` may touch per round |
+| `workflow.dispatch_loop.max_total_retries` | number | `2` | Non-negative integer | Unified per-round retry cap across lane failures and loop retries |
+| `workflow.dispatch_loop.verify_commands` | string[] | `[]` | Array of shell commands | Deterministic build/typecheck/lint/test commands run before LLM review |
+| `workflow.dispatch_loop.verify_timeout_ms` | number | `120000` | Positive integer (ms) | Per-command timeout for `verify_commands` |
+| `workflow.dispatch_loop.allow_empty_verify` | boolean | `false` | `true`, `false` | Explicitly allow empty `verify_commands` (fails closed by default when `dispatch_loop.enabled: true`) |
+| `workflow.dispatch_loop.idle_timeout_ms` | number | `90000` | Positive integer (ms) | Idle-output watchdog timeout for external OpenCode processes |
 | `workflow.node_repair` | boolean | `true` | `true`, `false` | Attempt automatic repair of failed plan nodes |
 | `workflow.node_repair_budget` | number | `2` | Any positive integer | Max repair retries per failed node |
 | `workflow.smart_zone_tokens` | number | `100000` | Any positive integer | Smart-zone token budget for phase-effort estimation (#2630, ADR-2629). A phase whose estimate exceeds this is flagged with a split recommendation — advisory only, never a block. A *policy default*, not a benchmark constant: degradation begins before the advertised context window is full, but the effective ceiling is model- and task-dependent, so the calibration loop corrects it per project. _Alias:_ `smart_zone_tokens` is the flat-key form used in `CONFIG_DEFAULTS`; `workflow.smart_zone_tokens` is the canonical namespaced form. |
