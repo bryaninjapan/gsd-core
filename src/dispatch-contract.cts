@@ -120,14 +120,14 @@ export function normalizeSeverity(
   if (upper === 'INFO') {
     return { severity: 'info', drifted: false, rawTerm };
   }
-  if (DRIFT_SEVERITIES.has(upper)) {
+  if (DRIFT_SEVERITIES.has(upper) || upper.length > 0) {
     return { severity: null, drifted: true, rawTerm };
   }
   const fromPrefix = normalizePrefix(prefix);
   if (fromPrefix !== null) {
     return { severity: fromPrefix, drifted: false, rawTerm };
   }
-  return { severity: null, drifted: rawTerm.length > 0, rawTerm };
+  return { severity: null, drifted: false, rawTerm };
 }
 
 /** Identify drifted schema field names (`finding`, `affected_field`, `suggested_fix`). */

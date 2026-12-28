@@ -446,5 +446,22 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     assert.equal(parseCheckOutput('plan-check', 'not yet passed\nPASSED? No').ok, false);
     assert.equal(parseCheckOutput('plan-check', '## Result\nPASSED\n').explicitPass, true);
     assert.equal(parseCheckOutput('code-review', '## Summary\nNo issues found.\n').explicitPass, true);
+
+    // Round 4 B5-2: Unknown severity like FATAL with WR/IN prefix must NOT be masked by prefix fallback
+    const wrFatal = normalizeSeverity('FATAL', 'WR');
+    assert.equal(wrFatal.severity, null);
+    assert.equal(wrFatal.drifted, true);
+    const inFatal = normalizeSeverity('FATAL', 'IN');
+    assert.equal(inFatal.severity, null);
+    assert.equal(inFatal.drifted, true);
+
+    const wrPlanFatal = parsePlanIssuesToFindings('## Issues\n- id: WR-01\n  severity: FATAL\n  plan: 03-01\n  description: Critical failure\n');
+    assert.equal(wrPlanFatal.length, 1);
+    assert.equal(wrPlanFatal[0].severity, 'critical');
+    assert.equal(wrPlanFatal[0].driftDetected, true);
+    const inPlanFatal = parsePlanIssuesToFindings('## Issues\n- id: IN-01\n  severity: FATAL\n  plan: 03-01\n  description: Critical failure\n');
+    assert.equal(inPlanFatal.length, 1);
+    assert.equal(inPlanFatal[0].severity, 'critical');
+    assert.equal(inPlanFatal[0].driftDetected, true);
   });
 });

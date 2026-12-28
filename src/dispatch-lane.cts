@@ -43,7 +43,7 @@ import {
 import { REVIEWER_LANES } from './review-lane-descriptor.cjs';
 import { applyPromptOverride, refuseIfOverCap, resolveLanePlan } from './review-lane-invocation.cjs';
 import { runLane, type LaneRunResult, type RunnerDeps, type SpawnOutcome } from './review-lane-runner.cjs';
-import { resolveExecutableBinary } from './shell-command-projection.cjs';
+import { resolveExecutableBinary, retryRenameSync } from './shell-command-projection.cjs';
 import { readOnlyGitEnv } from './read-only-git-env.cjs';
 
 export type DispatchRole = 'check' | 'revise' | 'code-review' | 'code-fixer';
@@ -1052,11 +1052,13 @@ export function acquireControllerLock(
     readonly staleMs?: number;
     readonly heartbeatIntervalMs?: number;
     readonly onHeartbeat?: (active: boolean) => void;
+    readonly onToken?: (token: string) => void;
   } = {},
 ): () => void {
   fs.mkdirSync(phaseDir, { recursive: true });
   const lockPath = path.join(phaseDir, 'DISPATCH-LOOP.lock');
   const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+  opts.onToken?.(lockToken);
   const staleMs =
     opts.staleMs ??
     Math.max(60_000, totalTimeoutMs * 2, (opts.verifyTimeoutMs ?? 120_000) * 2);
@@ -1067,22 +1069,70 @@ export function acquireControllerLock(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'EEXIST') {
+      const stealLockPath = `${lockPath}.steal`;
+      let stealFd: number | null = null;
       try {
         const st = fs.statSync(lockPath);
         const ownerRaw = fs.readFileSync(lockPath, 'utf8').trim();
         const ownerPid = Number(ownerRaw.split(':')[0]);
-        if (Date.now() - st.mtimeMs > staleMs && !isControllerPidAlive(ownerPid)) {
-          if (fs.readFileSync(lockPath, 'utf8').trim() === ownerRaw) {
-            fs.unlinkSync(lockPath);
-          }
-          fd = fs.openSync(lockPath, 'wx');
-          fs.writeSync(fd, `${lockToken}\n`);
-        } else {
+        if (Date.now() - st.mtimeMs <= staleMs || isControllerPidAlive(ownerPid)) {
           throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
         }
+        try {
+          stealFd = fs.openSync(stealLockPath, 'wx');
+          fs.writeSync(stealFd, `${lockToken}\n`);
+        } catch (stealErr) {
+          if ((stealErr as NodeJS.ErrnoException).code === 'EEXIST') {
+            try {
+              const stealSt = fs.statSync(stealLockPath);
+              const stealOwner = fs.readFileSync(stealLockPath, 'utf8').trim();
+              const stealPid = Number(stealOwner.split(':')[0]);
+              if (Date.now() - stealSt.mtimeMs > staleMs && !isControllerPidAlive(stealPid)) {
+                fs.unlinkSync(stealLockPath);
+                stealFd = fs.openSync(stealLockPath, 'wx');
+                fs.writeSync(stealFd, `${lockToken}\n`);
+              } else {
+                throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+              }
+            } catch (nestedSteal) {
+              if ((nestedSteal as Error).message.includes('holds lock')) throw nestedSteal;
+              throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+            }
+          } else {
+            throw stealErr;
+          }
+        }
+        const reSt = fs.statSync(lockPath);
+        const reOwnerRaw = fs.readFileSync(lockPath, 'utf8').trim();
+        const reOwnerPid = Number(reOwnerRaw.split(':')[0]);
+        if (Date.now() - reSt.mtimeMs <= staleMs || isControllerPidAlive(reOwnerPid)) {
+          throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+        }
+        const claimPath = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+        retryRenameSync(lockPath, claimPath);
+        try {
+          fs.unlinkSync(claimPath);
+        } catch {
+          /* ignore */
+        }
+        fd = fs.openSync(lockPath, 'wx');
+        fs.writeSync(fd, `${lockToken}\n`);
       } catch (inner) {
         if ((inner as Error).message.includes('holds lock')) throw inner;
         throw new Error(`Failed to acquire controller lock: ${lockPath}`);
+      } finally {
+        if (stealFd !== null) {
+          try {
+            fs.closeSync(stealFd);
+          } catch {
+            /* ignore */
+          }
+          try {
+            if (fs.existsSync(stealLockPath)) fs.unlinkSync(stealLockPath);
+          } catch {
+            /* ignore */
+          }
+        }
       }
     } else {
       throw err;
@@ -1174,10 +1224,30 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
     };
   }
 
+  let lockLost = false;
+  let ownedLockToken = '';
+  const controllerLockPath = path.join(opts.phaseDir, 'DISPATCH-LOOP.lock');
+  const isControllerLockHeld = (): boolean => {
+    if (lockLost) return false;
+    try {
+      return (
+        fs.existsSync(controllerLockPath) &&
+        fs.readFileSync(controllerLockPath, 'utf8').trim() === ownedLockToken
+      );
+    } catch {
+      return false;
+    }
+  };
   let releaseLock: () => void;
   try {
     releaseLock = acquireControllerLock(opts.phaseDir, cfg.totalTimeoutMs, {
       verifyTimeoutMs: cfg.verifyTimeoutMs,
+      onToken: (token) => {
+        ownedLockToken = token;
+      },
+      onHeartbeat: (active) => {
+        if (!active) lockLost = true;
+      },
     });
   } catch (err) {
     const fallback = createInitialLoopState(opts.mode, { autoMode: opts.autoMode ?? false });
@@ -1188,6 +1258,14 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
       error: err instanceof Error ? err.message : String(err),
     };
   }
+
+  const persistOrThrowIfLockLost = (nextState: DispatchLoopState): DispatchLoopState => {
+    if (!isControllerLockHeld()) {
+      lockLost = true;
+      throw new Error('Controller lock lost during execution (aborting state write fail-closed)');
+    }
+    return saveDispatchState(stateFilePath, nextState);
+  };
 
   try {
     const loaded = loadDispatchStateStrict(stateFilePath);
@@ -1211,7 +1289,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           state: 'ESCALATED',
           escalationReason: `Config/mode mismatch with persisted DISPATCH-STATE.json (state=${state.mode}/${state.zeroWarning}/${state.maxRounds}/${state.maxTotalRetries}/${state.autoMode} vs current=${opts.mode}/${cfg.zeroWarning}/${cfg.maxRounds}/${cfg.maxTotalRetries}/${opts.autoMode ?? state.autoMode})`,
         };
-        saveDispatchState(stateFilePath, escalated);
+        persistOrThrowIfLockLost(escalated);
         return {
           ok: false,
           state: escalated,
@@ -1230,7 +1308,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
 
     if (state.state === 'IDLE') {
       state = startLoop(state);
-      state = saveDispatchState(stateFilePath, state);
+      state = persistOrThrowIfLockLost(state);
     }
 
     const probe = opts.hasBinaryOverride ? { available: true, readOnlyAgentSupported: true } : probeOpenCodeReadOnly();
@@ -1243,6 +1321,10 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
       state.state === 'REVISING' ||
       state.state === 'FAILED'
     ) {
+      if (!isControllerLockHeld()) {
+        lockLost = true;
+        throw new Error('Controller lock lost during execution (aborting loop fail-closed)');
+      }
       if (state.state === 'FAILED') {
         if (state.failedStep === 'REVISING' && fs.existsSync(path.join(snapshotDir, 'manifest.json'))) {
           const restored = restoreFromSnapshotDir(opts.repoRoot, snapshotDir);
@@ -1252,12 +1334,12 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
               state: 'ESCALATED',
               escalationReason: 'Snapshot restore failed before write-role retry (fail-closed)',
             };
-            saveDispatchState(stateFilePath, state);
+            state = persistOrThrowIfLockLost(state);
             break;
           }
         }
         state = retryFailedStep(state, state.failedStep ?? 'CHECKING');
-        state = saveDispatchState(stateFilePath, state);
+        state = persistOrThrowIfLockLost(state);
         if (state.state === 'ESCALATED') break;
       }
 
@@ -1269,7 +1351,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
             state: 'ESCALATED',
             escalationReason: `Pre-verify git status probe failed: ${beforeVerifyRes.error}`,
           };
-          saveDispatchState(stateFilePath, state);
+          state = persistOrThrowIfLockLost(state);
           break;
         }
         const beforeVerifyDirty = new Set(beforeVerifyRes.files);
@@ -1277,10 +1359,14 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           timeoutMs: cfg.verifyTimeoutMs,
           allowEmpty: cfg.allowEmptyVerify,
         });
+        if (!isControllerLockHeld()) {
+          lockLost = true;
+          throw new Error('Controller lock lost during verify execution (aborting fail-closed)');
+        }
         if (verifyRes.skipped) {
           verifySkipped = true;
           state = { ...state, verifySkipped: true, verify_skipped: true };
-          state = saveDispatchState(stateFilePath, state);
+          state = persistOrThrowIfLockLost(state);
         }
         const afterVerifyRes = listGitDirtyRelPaths(opts.repoRoot);
         if (!afterVerifyRes.ok) {
@@ -1289,7 +1375,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
             state: 'ESCALATED',
             escalationReason: `Post-verify git status probe failed: ${afterVerifyRes.error}`,
           };
-          saveDispatchState(stateFilePath, state);
+          state = persistOrThrowIfLockLost(state);
           break;
         }
         const verifyCreatedDirty = afterVerifyRes.files.filter((f) => !beforeVerifyDirty.has(f));
@@ -1313,10 +1399,14 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
           ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
         });
+        if (!isControllerLockHeld()) {
+          lockLost = true;
+          throw new Error('Controller lock lost during check role (aborting fail-closed)');
+        }
 
         if (checkOutcome.guardViolation) {
           state = recordAuditViolation(state, [checkOutcome.guardViolation]);
-          saveDispatchState(stateFilePath, state);
+          state = persistOrThrowIfLockLost(state);
           break;
         }
 
@@ -1337,7 +1427,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
         }
 
         state = recordCheckOutcome(state, effectiveStatus);
-        state = saveDispatchState(stateFilePath, state);
+        state = persistOrThrowIfLockLost(state);
         if (state.state === 'FAILED' || state.state === 'ESCALATED') continue;
 
         let combined: NormalizedFinding[] = parsedFindings;
@@ -1349,7 +1439,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
               state: 'ESCALATED',
               escalationReason: `Review history ledger load failed: ${hist.error}`,
             };
-            saveDispatchState(stateFilePath, state);
+            state = persistOrThrowIfLockLost(state);
             break;
           }
           combined = deduplicateCrossFormatFindings(parsedFindings, hist.findings);
@@ -1374,7 +1464,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
               state: 'ESCALATED',
               escalationReason: `Failed to read REVIEWS.md conflict slot: ${err instanceof Error ? err.message : String(err)}`,
             };
-            saveDispatchState(stateFilePath, state);
+            state = persistOrThrowIfLockLost(state);
             break;
           }
         }
@@ -1390,7 +1480,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           verify_skipped: verifySkipped,
           expectedDirtyFiles,
         };
-        state = saveDispatchState(stateFilePath, state);
+        state = persistOrThrowIfLockLost(state);
         continue;
       }
 
@@ -1410,10 +1500,14 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
           ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
         });
+        if (!isControllerLockHeld()) {
+          lockLost = true;
+          throw new Error('Controller lock lost during write role (aborting fail-closed)');
+        }
 
         if (writeOutcome.guardViolation) {
           state = recordAuditViolation(state, [writeOutcome.guardViolation]);
-          saveDispatchState(stateFilePath, state);
+          state = persistOrThrowIfLockLost(state);
           break;
         }
 
@@ -1423,7 +1517,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           const existing = fs.existsSync(reviewsPath) ? fs.readFileSync(reviewsPath, 'utf8') : '';
           fs.writeFileSync(reviewsPath, upsertConflictSlot(existing, conflict), 'utf8');
           state = recordRevisionOutcome(state, { kind: 'conflict', conflict });
-          saveDispatchState(stateFilePath, state);
+          state = persistOrThrowIfLockLost(state);
           break;
         }
 
@@ -1440,7 +1534,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
             expectedDirtyFiles,
           };
         }
-        state = saveDispatchState(stateFilePath, state);
+        state = persistOrThrowIfLockLost(state);
       }
     }
 
@@ -1449,6 +1543,16 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
       state,
       verifySkipped,
     };
+  } catch (err) {
+    if (lockLost) {
+      return {
+        ok: false,
+        state: createInitialLoopState(opts.mode, { autoMode: opts.autoMode ?? false }),
+        verifySkipped: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    throw err;
   } finally {
     releaseLock();
   }

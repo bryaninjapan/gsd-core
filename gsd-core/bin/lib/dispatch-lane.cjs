@@ -867,6 +867,7 @@ function acquireControllerLock(phaseDir, totalTimeoutMs, opts = {}) {
     node_fs_1.default.mkdirSync(phaseDir, { recursive: true });
     const lockPath = node_path_1.default.join(phaseDir, 'DISPATCH-LOOP.lock');
     const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+    opts.onToken?.(lockToken);
     const staleMs = opts.staleMs ??
         Math.max(60_000, totalTimeoutMs * 2, (opts.verifyTimeoutMs ?? 120_000) * 2);
     let fd;
@@ -877,25 +878,82 @@ function acquireControllerLock(phaseDir, totalTimeoutMs, opts = {}) {
     catch (err) {
         const code = err.code;
         if (code === 'EEXIST') {
+            const stealLockPath = `${lockPath}.steal`;
+            let stealFd = null;
             try {
                 const st = node_fs_1.default.statSync(lockPath);
                 const ownerRaw = node_fs_1.default.readFileSync(lockPath, 'utf8').trim();
                 const ownerPid = Number(ownerRaw.split(':')[0]);
-                if (Date.now() - st.mtimeMs > staleMs && !isControllerPidAlive(ownerPid)) {
-                    if (node_fs_1.default.readFileSync(lockPath, 'utf8').trim() === ownerRaw) {
-                        node_fs_1.default.unlinkSync(lockPath);
-                    }
-                    fd = node_fs_1.default.openSync(lockPath, 'wx');
-                    node_fs_1.default.writeSync(fd, `${lockToken}\n`);
-                }
-                else {
+                if (Date.now() - st.mtimeMs <= staleMs || isControllerPidAlive(ownerPid)) {
                     throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
                 }
+                try {
+                    stealFd = node_fs_1.default.openSync(stealLockPath, 'wx');
+                    node_fs_1.default.writeSync(stealFd, `${lockToken}\n`);
+                }
+                catch (stealErr) {
+                    if (stealErr.code === 'EEXIST') {
+                        try {
+                            const stealSt = node_fs_1.default.statSync(stealLockPath);
+                            const stealOwner = node_fs_1.default.readFileSync(stealLockPath, 'utf8').trim();
+                            const stealPid = Number(stealOwner.split(':')[0]);
+                            if (Date.now() - stealSt.mtimeMs > staleMs && !isControllerPidAlive(stealPid)) {
+                                node_fs_1.default.unlinkSync(stealLockPath);
+                                stealFd = node_fs_1.default.openSync(stealLockPath, 'wx');
+                                node_fs_1.default.writeSync(stealFd, `${lockToken}\n`);
+                            }
+                            else {
+                                throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+                            }
+                        }
+                        catch (nestedSteal) {
+                            if (nestedSteal.message.includes('holds lock'))
+                                throw nestedSteal;
+                            throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+                        }
+                    }
+                    else {
+                        throw stealErr;
+                    }
+                }
+                const reSt = node_fs_1.default.statSync(lockPath);
+                const reOwnerRaw = node_fs_1.default.readFileSync(lockPath, 'utf8').trim();
+                const reOwnerPid = Number(reOwnerRaw.split(':')[0]);
+                if (Date.now() - reSt.mtimeMs <= staleMs || isControllerPidAlive(reOwnerPid)) {
+                    throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+                }
+                const claimPath = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+                (0, shell_command_projection_cjs_1.retryRenameSync)(lockPath, claimPath);
+                try {
+                    node_fs_1.default.unlinkSync(claimPath);
+                }
+                catch {
+                    /* ignore */
+                }
+                fd = node_fs_1.default.openSync(lockPath, 'wx');
+                node_fs_1.default.writeSync(fd, `${lockToken}\n`);
             }
             catch (inner) {
                 if (inner.message.includes('holds lock'))
                     throw inner;
                 throw new Error(`Failed to acquire controller lock: ${lockPath}`);
+            }
+            finally {
+                if (stealFd !== null) {
+                    try {
+                        node_fs_1.default.closeSync(stealFd);
+                    }
+                    catch {
+                        /* ignore */
+                    }
+                    try {
+                        if (node_fs_1.default.existsSync(stealLockPath))
+                            node_fs_1.default.unlinkSync(stealLockPath);
+                    }
+                    catch {
+                        /* ignore */
+                    }
+                }
             }
         }
         else {
@@ -980,10 +1038,31 @@ async function runDispatchLoopController(opts) {
             error: 'workflow.dispatch_loop.verify_commands is empty (fail-closed; set allow_empty_verify: true to bypass)',
         };
     }
+    let lockLost = false;
+    let ownedLockToken = '';
+    const controllerLockPath = node_path_1.default.join(opts.phaseDir, 'DISPATCH-LOOP.lock');
+    const isControllerLockHeld = () => {
+        if (lockLost)
+            return false;
+        try {
+            return (node_fs_1.default.existsSync(controllerLockPath) &&
+                node_fs_1.default.readFileSync(controllerLockPath, 'utf8').trim() === ownedLockToken);
+        }
+        catch {
+            return false;
+        }
+    };
     let releaseLock;
     try {
         releaseLock = acquireControllerLock(opts.phaseDir, cfg.totalTimeoutMs, {
             verifyTimeoutMs: cfg.verifyTimeoutMs,
+            onToken: (token) => {
+                ownedLockToken = token;
+            },
+            onHeartbeat: (active) => {
+                if (!active)
+                    lockLost = true;
+            },
         });
     }
     catch (err) {
@@ -995,6 +1074,13 @@ async function runDispatchLoopController(opts) {
             error: err instanceof Error ? err.message : String(err),
         };
     }
+    const persistOrThrowIfLockLost = (nextState) => {
+        if (!isControllerLockHeld()) {
+            lockLost = true;
+            throw new Error('Controller lock lost during execution (aborting state write fail-closed)');
+        }
+        return (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, nextState);
+    };
     try {
         const loaded = (0, dispatch_loop_cjs_1.loadDispatchStateStrict)(stateFilePath);
         if (loaded.status === 'corrupt') {
@@ -1014,7 +1100,7 @@ async function runDispatchLoopController(opts) {
                     state: 'ESCALATED',
                     escalationReason: `Config/mode mismatch with persisted DISPATCH-STATE.json (state=${state.mode}/${state.zeroWarning}/${state.maxRounds}/${state.maxTotalRetries}/${state.autoMode} vs current=${opts.mode}/${cfg.zeroWarning}/${cfg.maxRounds}/${cfg.maxTotalRetries}/${opts.autoMode ?? state.autoMode})`,
                 };
-                (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, escalated);
+                persistOrThrowIfLockLost(escalated);
                 return {
                     ok: false,
                     state: escalated,
@@ -1033,7 +1119,7 @@ async function runDispatchLoopController(opts) {
         }
         if (state.state === 'IDLE') {
             state = (0, dispatch_loop_cjs_1.startLoop)(state);
-            state = (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+            state = persistOrThrowIfLockLost(state);
         }
         const probe = opts.hasBinaryOverride ? { available: true, readOnlyAgentSupported: true } : probeOpenCodeReadOnly();
         let expectedDirtyFiles = [...(state.expectedDirtyFiles ?? [])];
@@ -1042,6 +1128,10 @@ async function runDispatchLoopController(opts) {
         while (state.state === 'CHECKING' ||
             state.state === 'REVISING' ||
             state.state === 'FAILED') {
+            if (!isControllerLockHeld()) {
+                lockLost = true;
+                throw new Error('Controller lock lost during execution (aborting loop fail-closed)');
+            }
             if (state.state === 'FAILED') {
                 if (state.failedStep === 'REVISING' && node_fs_1.default.existsSync(node_path_1.default.join(snapshotDir, 'manifest.json'))) {
                     const restored = (0, dispatch_verify_cjs_1.restoreFromSnapshotDir)(opts.repoRoot, snapshotDir);
@@ -1051,12 +1141,12 @@ async function runDispatchLoopController(opts) {
                             state: 'ESCALATED',
                             escalationReason: 'Snapshot restore failed before write-role retry (fail-closed)',
                         };
-                        (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                        state = persistOrThrowIfLockLost(state);
                         break;
                     }
                 }
                 state = (0, dispatch_loop_cjs_1.retryFailedStep)(state, state.failedStep ?? 'CHECKING');
-                state = (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                state = persistOrThrowIfLockLost(state);
                 if (state.state === 'ESCALATED')
                     break;
             }
@@ -1068,7 +1158,7 @@ async function runDispatchLoopController(opts) {
                         state: 'ESCALATED',
                         escalationReason: `Pre-verify git status probe failed: ${beforeVerifyRes.error}`,
                     };
-                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    state = persistOrThrowIfLockLost(state);
                     break;
                 }
                 const beforeVerifyDirty = new Set(beforeVerifyRes.files);
@@ -1076,10 +1166,14 @@ async function runDispatchLoopController(opts) {
                     timeoutMs: cfg.verifyTimeoutMs,
                     allowEmpty: cfg.allowEmptyVerify,
                 });
+                if (!isControllerLockHeld()) {
+                    lockLost = true;
+                    throw new Error('Controller lock lost during verify execution (aborting fail-closed)');
+                }
                 if (verifyRes.skipped) {
                     verifySkipped = true;
                     state = { ...state, verifySkipped: true, verify_skipped: true };
-                    state = (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    state = persistOrThrowIfLockLost(state);
                 }
                 const afterVerifyRes = listGitDirtyRelPaths(opts.repoRoot);
                 if (!afterVerifyRes.ok) {
@@ -1088,7 +1182,7 @@ async function runDispatchLoopController(opts) {
                         state: 'ESCALATED',
                         escalationReason: `Post-verify git status probe failed: ${afterVerifyRes.error}`,
                     };
-                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    state = persistOrThrowIfLockLost(state);
                     break;
                 }
                 const verifyCreatedDirty = afterVerifyRes.files.filter((f) => !beforeVerifyDirty.has(f));
@@ -1111,9 +1205,13 @@ async function runDispatchLoopController(opts) {
                     ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
                     ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
                 });
+                if (!isControllerLockHeld()) {
+                    lockLost = true;
+                    throw new Error('Controller lock lost during check role (aborting fail-closed)');
+                }
                 if (checkOutcome.guardViolation) {
                     state = (0, dispatch_loop_cjs_1.recordAuditViolation)(state, [checkOutcome.guardViolation]);
-                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    state = persistOrThrowIfLockLost(state);
                     break;
                 }
                 let effectiveStatus = checkOutcome.dispatchStatus;
@@ -1133,7 +1231,7 @@ async function runDispatchLoopController(opts) {
                     }
                 }
                 state = (0, dispatch_loop_cjs_1.recordCheckOutcome)(state, effectiveStatus);
-                state = (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                state = persistOrThrowIfLockLost(state);
                 if (state.state === 'FAILED' || state.state === 'ESCALATED')
                     continue;
                 let combined = parsedFindings;
@@ -1145,7 +1243,7 @@ async function runDispatchLoopController(opts) {
                             state: 'ESCALATED',
                             escalationReason: `Review history ledger load failed: ${hist.error}`,
                         };
-                        (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                        state = persistOrThrowIfLockLost(state);
                         break;
                     }
                     combined = (0, dispatch_contract_cjs_1.deduplicateCrossFormatFindings)(parsedFindings, hist.findings);
@@ -1164,7 +1262,7 @@ async function runDispatchLoopController(opts) {
                             state: 'ESCALATED',
                             escalationReason: `Failed to read REVIEWS.md conflict slot: ${err instanceof Error ? err.message : String(err)}`,
                         };
-                        (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                        state = persistOrThrowIfLockLost(state);
                         break;
                     }
                 }
@@ -1179,7 +1277,7 @@ async function runDispatchLoopController(opts) {
                     verify_skipped: verifySkipped,
                     expectedDirtyFiles,
                 };
-                state = (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                state = persistOrThrowIfLockLost(state);
                 continue;
             }
             if (state.state === 'REVISING') {
@@ -1198,9 +1296,13 @@ async function runDispatchLoopController(opts) {
                     ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
                     ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
                 });
+                if (!isControllerLockHeld()) {
+                    lockLost = true;
+                    throw new Error('Controller lock lost during write role (aborting fail-closed)');
+                }
                 if (writeOutcome.guardViolation) {
                     state = (0, dispatch_loop_cjs_1.recordAuditViolation)(state, [writeOutcome.guardViolation]);
-                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    state = persistOrThrowIfLockLost(state);
                     break;
                 }
                 const conflict = parseRevisionConflictFromOutput(writeOutcome.rawOutput);
@@ -1209,7 +1311,7 @@ async function runDispatchLoopController(opts) {
                     const existing = node_fs_1.default.existsSync(reviewsPath) ? node_fs_1.default.readFileSync(reviewsPath, 'utf8') : '';
                     node_fs_1.default.writeFileSync(reviewsPath, (0, dispatch_loop_cjs_1.upsertConflictSlot)(existing, conflict), 'utf8');
                     state = (0, dispatch_loop_cjs_1.recordRevisionOutcome)(state, { kind: 'conflict', conflict });
-                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    state = persistOrThrowIfLockLost(state);
                     break;
                 }
                 if (writeOutcome.dispatchStatus.kind === 'dispatch_failed') {
@@ -1226,7 +1328,7 @@ async function runDispatchLoopController(opts) {
                         expectedDirtyFiles,
                     };
                 }
-                state = (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                state = persistOrThrowIfLockLost(state);
             }
         }
         return {
@@ -1234,6 +1336,17 @@ async function runDispatchLoopController(opts) {
             state,
             verifySkipped,
         };
+    }
+    catch (err) {
+        if (lockLost) {
+            return {
+                ok: false,
+                state: (0, dispatch_loop_cjs_1.createInitialLoopState)(opts.mode, { autoMode: opts.autoMode ?? false }),
+                verifySkipped: false,
+                error: err instanceof Error ? err.message : String(err),
+            };
+        }
+        throw err;
     }
     finally {
         releaseLock();

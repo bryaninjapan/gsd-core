@@ -427,5 +427,51 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     releaseLock();
     assert.equal(fs.existsSync(lockFile), true);
     fs.unlinkSync(lockFile);
+
+    // Round 4 B3-1a: Stale lock with dead PID is atomically stolen; live PID with expired mtime is NOT stolen
+    fs.writeFileSync(lockFile, '99999999:0:dead-pid\n');
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.utimesSync(lockFile, oldTime, oldTime);
+    const stolenRelease = acquireControllerLock(lockDir, 300_000, { staleMs: 1_000 });
+    assert.match(fs.readFileSync(lockFile, 'utf8'), new RegExp(`^${process.pid}:`));
+    // Live PID lock with expired mtime must still reject contention
+    fs.utimesSync(lockFile, oldTime, oldTime);
+    assert.throws(() => acquireControllerLock(lockDir, 300_000, { staleMs: 1_000 }), /holds lock/);
+    stolenRelease();
+    assert.equal(fs.existsSync(lockFile), false);
+
+    // Round 4 B3-1b: Production controller aborts fail-closed when lock is lost mid-run
+    const lockLossDir = path.join(tmpDir, '.planning', 'phases', '98-lock-loss');
+    fs.mkdirSync(lockLossDir, { recursive: true });
+    fs.writeFileSync(path.join(lockLossDir, '03-01-PLAN.md'), '---\nphase: 98-lock-loss\nplan: 01\n---\n');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, enabled: true, verify_timeout_ms: 15_000 } },
+      }),
+    );
+    const lossLockPath = path.join(lockLossDir, 'DISPATCH-LOOP.lock');
+    const lossRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: lockLossDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        fs.writeFileSync(lossLockPath, '99999999:0:hijacked\n');
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(lossRes.ok, false);
+    assert.match(lossRes.error, /Controller lock lost/);
+    // Foreign lock must NOT be removed by the aborted controller
+    assert.equal(fs.readFileSync(lossLockPath, 'utf8').trim(), '99999999:0:hijacked');
+    fs.unlinkSync(lossLockPath);
   });
 });
