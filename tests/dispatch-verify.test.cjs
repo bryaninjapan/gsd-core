@@ -215,6 +215,12 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     assert.equal(cjsApiCheck.violated, true);
     assert.deepEqual(cjsApiCheck.unauthorizedApiFiles, ['cjs-api.cjs']);
 
+    // DEBT-05: TypeScript/CJS `export =` pattern detected
+    fs.writeFileSync(path.join(tmpDir, 'eq-api.cts'), 'export = { added: true };\n');
+    const eqApiCheck = detectPublicApiChanges(tmpDir, head, ['eq-api.cts'], []);
+    assert.equal(eqApiCheck.violated, true);
+    assert.deepEqual(eqApiCheck.unauthorizedApiFiles, ['eq-api.cts']);
+
     // B3: Non-blocking async verify runner catches failure & passes success
     const { runVerifyCommandsAsync } = require('../gsd-core/bin/lib/dispatch-verify.cjs');
     const asyncPass = await runVerifyCommandsAsync(tmpDir, ['node -e "process.exit(0)"']);
@@ -222,5 +228,39 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     const asyncFail = await runVerifyCommandsAsync(tmpDir, ['node -e "process.exit(3)"']);
     assert.equal(asyncFail.passed, false);
     assert.equal(asyncFail.findings.length, 1);
+
+    // DEBT-05: restoreFromSnapshotDir propagates rollback error instead of swallowing it
+    const os = require('node:os');
+    const rbRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-rb-repo-'));
+    const rbSnap = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-rb-snap-'));
+    try {
+      const crypto = require('node:crypto');
+      const f1 = 'a.txt';
+      const f2 = 'b.txt';
+      fs.writeFileSync(path.join(rbRepo, f1), 'orig-a');
+      // Make b.txt a directory so writeFileSync fails on Pass 2, and make a.txt read-only/blocked or simulate via dir
+      fs.mkdirSync(path.join(rbRepo, f2));
+      const bufA = Buffer.from('snap-a');
+      const bufB = Buffer.from('snap-b');
+      const keyA = crypto.createHash('sha256').update(f1).digest('hex').slice(0, 16);
+      const keyB = crypto.createHash('sha256').update(f2).digest('hex').slice(0, 16);
+      fs.writeFileSync(path.join(rbSnap, `${keyA}.bak`), bufA);
+      fs.writeFileSync(path.join(rbSnap, `${keyB}.bak`), bufB);
+      fs.writeFileSync(
+        path.join(rbSnap, 'manifest.json'),
+        JSON.stringify({
+          entries: [
+            { relPath: f1, existed: true, hash: crypto.createHash('sha256').update(bufA).digest('hex'), key: keyA },
+            { relPath: f2, existed: true, hash: crypto.createHash('sha256').update(bufB).digest('hex'), key: keyB },
+          ],
+        }),
+      );
+      const rbRes = restoreFromSnapshotDir(rbRepo, rbSnap);
+      assert.equal(rbRes.ok, false);
+      assert.equal(fs.readFileSync(path.join(rbRepo, f1), 'utf8'), 'orig-a');
+    } finally {
+      cleanup(rbRepo);
+      cleanup(rbSnap);
+    }
   });
 });

@@ -114,7 +114,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(fs.readFileSync(path.join(tmpDir, 'src', 'app.ts'), 'utf8').trim(), 'export const val = 1;');
 
     // Prompt over cap refused (refuseIfOverCap)
-    const hugeInstructions = 'X'.repeat(600_000);
+    const hugeInstructions = 'X'.repeat(1_000_000);
     const hugePrompt = assembleRolePrompt({
       repoRoot: tmpDir,
       phaseDir,
@@ -124,6 +124,35 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
       extraInstructions: hugeInstructions,
     });
     assert.ok(hugePrompt.length > 500_000);
+    const cfgPathOver = path.join(tmpDir, '.planning', 'config.json');
+    const origCfgOver = JSON.parse(fs.readFileSync(cfgPathOver, 'utf8'));
+    fs.writeFileSync(cfgPathOver, JSON.stringify({ ...origCfgOver, review: { ...(origCfgOver.review || {}), max_prompt_tokens: 1000 } }));
+    const overCapRes = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: path.join(phaseDir, 'DISPATCH-STATE.json'),
+      role: 'check',
+      config: { ...readDispatchLoopConfig(tmpDir), enabled: true },
+      openFindings: [],
+      readOnlyAgentSupported: true,
+      extraInstructions: hugeInstructions,
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({ status: 0, stdout: '', stderr: '', idleTimedOut: false }),
+    });
+    fs.writeFileSync(cfgPathOver, JSON.stringify(origCfgOver));
+    assert.equal(overCapRes.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(overCapRes.dispatchStatus.detail, /prompt_over_cap|over.*cap|exceeds/i);
+
+    // DEBT-05: First-round code-review prompt surfaces target file list
+    const crRound1Prompt = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'code-review',
+      zeroWarning: false,
+      openFindings: [],
+    });
+    assert.match(crRound1Prompt, /Files in scope:/);
     // Read-only role without readOnlyAgentSupported fails closed (B2)
     const unconfirmedPlan = await executeDispatchRole({
       repoRoot: tmpDir,
@@ -473,5 +502,93 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     // Foreign lock must NOT be removed by the aborted controller
     assert.equal(fs.readFileSync(lossLockPath, 'utf8').trim(), '99999999:0:hijacked');
     fs.unlinkSync(lossLockPath);
+
+    // DEBT-02: strictReadDispatchLoopConfig rejects non-object review, unknown review.*, and timeout > 600000
+    const { resolveDispatchIsolationOrAbort } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+    for (const badReview of [
+      'bad',
+      { unknown_key: true },
+      { timeouts: { opencode: 600_001 } },
+    ]) {
+      fs.writeFileSync(cfgPath, JSON.stringify({ ...origCfg, review: badReview }));
+      assert.equal(strictReadDispatchLoopConfig(tmpDir).ok, false);
+    }
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...origCfg, workflow: { ...origCfg.workflow, dispatch_loop: { ...origCfg.workflow.dispatch_loop, max_rounds: 11 } } }));
+    assert.equal(strictReadDispatchLoopConfig(tmpDir).ok, false);
+    fs.writeFileSync(cfgPath, JSON.stringify(origCfg));
+
+    // DEBT-03: isolationOverride still enforces linked worktree unless allowNonWorktreeForTest=true
+    const wtReject = resolveDispatchIsolationOrAbort(tmpDir, () => ({ ok: true, mode: 'orchestrator-worktree' }));
+    assert.equal(wtReject.ok, false);
+    assert.match(wtReject.reason, /linked worktree/);
+    const wtAllow = resolveDispatchIsolationOrAbort(tmpDir, () => ({ ok: true, mode: 'orchestrator-worktree' }), true);
+    assert.equal(wtAllow.ok, true);
+
+    // DEBT-03: Concurrent .steal stale lock recovery via atomic rename-to-claim + token-verified cleanup
+    const stealDir = path.join(tmpDir, '.planning', 'phases', '97-steal-race');
+    fs.mkdirSync(stealDir, { recursive: true });
+    const raceLock = path.join(stealDir, 'DISPATCH-LOOP.lock');
+    const raceSteal = `${raceLock}.steal`;
+    fs.writeFileSync(raceLock, '99999999:0:dead-main\n');
+    fs.writeFileSync(raceSteal, '99999998:0:dead-steal\n');
+    fs.utimesSync(raceLock, oldTime, oldTime);
+    fs.utimesSync(raceSteal, oldTime, oldTime);
+    const raceRel = acquireControllerLock(stealDir, 300_000, { staleMs: 1_000 });
+    assert.match(fs.readFileSync(raceLock, 'utf8'), new RegExp(`^${process.pid}:`));
+    assert.equal(fs.existsSync(raceSteal), false);
+    raceRel();
+    assert.equal(fs.existsSync(raceLock), false);
+
+    // DEBT-02 & DEBT-03 & DEBT-05: --force records forcedRuns; roundBaselineDirtyFiles resets; resume rejects verifyCommands mismatch
+    const forceDir = path.join(tmpDir, '.planning', 'phases', '96-force-baseline');
+    fs.mkdirSync(forceDir, { recursive: true });
+    fs.writeFileSync(path.join(forceDir, '04-01-PLAN.md'), '---\nphase: 96-force-baseline\nplan: 01\n---\n');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, enabled: false, verify_commands: ['node -e "process.exit(0)"'] } },
+      }),
+    );
+    const forceRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: forceDir,
+      mode: 'plan-check',
+      force: true,
+      forceReason: 'debt-05-test',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+        stderr: '',
+        idleTimedOut: false,
+      }),
+    });
+    assert.equal(forceRes.ok, true);
+    assert.equal(forceRes.state.forcedRuns.length, 1);
+    assert.equal(forceRes.state.forcedRuns[0].reason, 'debt-05-test');
+    assert.ok(Array.isArray(forceRes.state.roundBaselineDirtyFiles));
+
+    // Resume mismatch on verifyCommands escalates fail-closed
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, enabled: true, verify_commands: ['node -e "process.exit(1)"'] } },
+      }),
+    );
+    const mismatchRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: forceDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({ status: 0, stdout: '', stderr: '', idleTimedOut: false }),
+    });
+    assert.equal(mismatchRes.ok, false);
+    assert.equal(mismatchRes.state.state, 'ESCALATED');
+    assert.match(mismatchRes.error, /verify\/fixer config mismatch/);
+    fs.writeFileSync(cfgPath, JSON.stringify(origCfg));
   });
 });

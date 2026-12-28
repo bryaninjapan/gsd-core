@@ -5632,31 +5632,36 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
       if (slotPath === null) {
         error(`dispatch-loop resolve: --slot escapes phase directory: ${slotRel}`);
       }
-      if (fs.existsSync(slotPath)) {
+      if (!fs.existsSync(slotPath)) {
+        if (parsed.slot) {
+          error(`dispatch-loop resolve: conflict slot file not found: ${slotRel}`);
+        }
+      } else {
         const md = fs.readFileSync(slotPath, 'utf8');
         const targetProp = current.pendingConflict && current.pendingConflict.requiredProperty;
         const targetKey =
           current.pendingConflict && current.pendingConflict.dimension && current.pendingConflict.target
             ? `${current.pendingConflict.dimension}/${current.pendingConflict.target}`
             : null;
-        if (targetProp) {
-          let replaced = false;
-          const updatedMd = md
-            .split(/\r?\n/)
-            .map((line) => {
-              if (!replaced && /^[ \t]*- \[ \] REVISION_CONFLICT\b/.test(line)) {
-                const matchesProp = line.includes(targetProp);
-                const matchesKey = !targetKey || line.includes(targetKey);
-                if (matchesProp && matchesKey) {
-                  replaced = true;
-                  return line.replace('- [ ] REVISION_CONFLICT', '- [x] REVISION_CONFLICT');
-                }
+        let replaced = false;
+        const updatedMd = md
+          .split(/\r?\n/)
+          .map((line) => {
+            if (!replaced && /^[ \t]*- \[ \] REVISION_CONFLICT\b/.test(line)) {
+              const matchesProp = !targetProp || line.includes(targetProp);
+              const matchesKey = !targetKey || line.includes(targetKey);
+              if (matchesProp && matchesKey) {
+                replaced = true;
+                return line.replace('- [ ] REVISION_CONFLICT', '- [x] REVISION_CONFLICT');
               }
-              return line;
-            })
-            .join('\n');
-          if (updatedMd !== md) fs.writeFileSync(slotPath, updatedMd, 'utf8');
+            }
+            return line;
+          })
+          .join('\n');
+        if ((parsed.slot || current.pendingConflict) && !replaced) {
+          error(`dispatch-loop resolve: no matching open REVISION_CONFLICT slot found in ${slotRel}`);
         }
+        if (updatedMd !== md) fs.writeFileSync(slotPath, updatedMd, 'utf8');
       }
     } else if (action === 'proceed' || action === 'adjust') {
       next = loopLib.resolveEscalation(current, action, resolution);
@@ -5675,12 +5680,14 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
     }
     const autoMode = parsed.auto === true;
     const force = parsed.force === true;
+    const forceReason = typeof parsed['force-reason'] === 'string' ? parsed['force-reason'] : undefined;
     const res = await laneLib.runDispatchLoopController({
       repoRoot: cwd,
       phaseDir,
       mode: kind === 'plan' ? 'plan-check' : 'code-review',
       autoMode,
       force,
+      ...(forceReason ? { forceReason } : {}),
     });
     if (res.error && !res.state) {
       error(res.error);

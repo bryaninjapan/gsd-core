@@ -70,8 +70,22 @@ export interface DispatchLoopState {
   readonly verifySkipped?: boolean;
   readonly verify_skipped?: boolean;
   readonly expectedDirtyFiles?: readonly string[];
+  readonly roundBaselineDirtyFiles?: readonly string[];
+  readonly verifyDirtyFiles?: readonly string[];
+  readonly forcedRuns?: readonly {
+    readonly timestamp: string;
+    readonly mode: LoopMode;
+    readonly reason: string;
+  }[];
+  readonly configSnapshot?: {
+    readonly verifyCommands: readonly string[];
+    readonly allowEmptyVerify: boolean;
+    readonly maxFixerFiles: number;
+  };
   readonly stateSeq?: number;
 }
+
+export const MAX_DISPATCH_ROUNDS = 10;
 
 export interface ClosedScopeFilterResult {
   readonly inScope: NormalizedFinding[];
@@ -141,12 +155,48 @@ const VALID_LOOP_STATES = new Set<LoopStateName>([
 function isFindingShape(v: unknown): boolean {
   if (!v || typeof v !== 'object') return false;
   const f = v as Record<string, unknown>;
+  const validSev = (s: unknown): boolean => s === 'critical' || s === 'warning' || s === 'info';
   return (
     typeof f.id === 'string' &&
+    f.id.trim().length > 0 &&
     typeof f.dimension === 'string' &&
     f.dimension.trim().length > 0 &&
+    typeof f.description === 'string' &&
+    f.description.trim().length > 0 &&
     (f.sourceKind === 'plan' || f.sourceKind === 'code') &&
-    (f.severity === 'critical' || f.severity === 'warning' || f.severity === 'info')
+    validSev(f.severity) &&
+    validSev(f.preDowngradeSeverity) &&
+    typeof f.recurrence === 'number' &&
+    Number.isInteger(f.recurrence) &&
+    f.recurrence >= 1 &&
+    typeof f.driftDetected === 'boolean'
+  );
+}
+
+const VALID_ARBITRATION_ACTIONS = new Set(['proceed', 'adjust', 'resolve_conflict', 'escalate']);
+
+function isArbitrationEntryShape(v: unknown): boolean {
+  if (!v || typeof v !== 'object') return false;
+  const e = v as Record<string, unknown>;
+  return (
+    typeof e.timestamp === 'string' &&
+    e.timestamp.trim().length > 0 &&
+    typeof e.action === 'string' &&
+    VALID_ARBITRATION_ACTIONS.has(e.action) &&
+    typeof e.reason === 'string' &&
+    (e.resolution === undefined || typeof e.resolution === 'string')
+  );
+}
+
+function isForcedRunShape(v: unknown): boolean {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.timestamp === 'string' &&
+    r.timestamp.trim().length > 0 &&
+    (r.mode === 'plan-check' || r.mode === 'code-review') &&
+    typeof r.reason === 'string' &&
+    r.reason.trim().length > 0
   );
 }
 
@@ -180,6 +230,7 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
     parsed.iteration < 0 ||
     !Number.isInteger(parsed.maxRounds) ||
     parsed.maxRounds < 1 ||
+    parsed.maxRounds > MAX_DISPATCH_ROUNDS ||
     !Number.isInteger(parsed.retryCount) ||
     parsed.retryCount < 0 ||
     !Number.isInteger(parsed.maxTotalRetries) ||
@@ -198,7 +249,11 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
       (typeof parsed.pendingConflict !== 'object' ||
         typeof parsed.pendingConflict.dimension !== 'string' ||
         typeof parsed.pendingConflict.target !== 'string' ||
-        typeof parsed.pendingConflict.requiredProperty !== 'string')) ||
+        typeof parsed.pendingConflict.requiredProperty !== 'string' ||
+        typeof parsed.pendingConflict.conflictsWith !== 'string' ||
+        typeof parsed.pendingConflict.alternatives !== 'string')) ||
+    (parsed.escalationReason !== null && typeof parsed.escalationReason !== 'string') ||
+    (parsed.failureReason !== null && typeof parsed.failureReason !== 'string') ||
     (parsed.stateSeq !== undefined && (!Number.isInteger(parsed.stateSeq) || parsed.stateSeq < 1)) ||
     !Array.isArray(parsed.round1Findings) ||
     !parsed.round1Findings.every(isFindingShape) ||
@@ -207,6 +262,7 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
     !Array.isArray(parsed.backlogFindings) ||
     !parsed.backlogFindings.every(isFindingShape) ||
     !Array.isArray(parsed.arbitrationHistory) ||
+    !parsed.arbitrationHistory.every(isArbitrationEntryShape) ||
     (parsed.verifySkipped !== undefined && typeof parsed.verifySkipped !== 'boolean') ||
     (parsed.verify_skipped !== undefined && typeof parsed.verify_skipped !== 'boolean') ||
     (parsed.verifySkipped !== undefined &&
@@ -214,7 +270,23 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
       parsed.verifySkipped !== parsed.verify_skipped) ||
     (parsed.expectedDirtyFiles !== undefined &&
       (!Array.isArray(parsed.expectedDirtyFiles) ||
-        !parsed.expectedDirtyFiles.every((p) => typeof p === 'string')))
+        !parsed.expectedDirtyFiles.every((p) => typeof p === 'string'))) ||
+    (parsed.roundBaselineDirtyFiles !== undefined &&
+      (!Array.isArray(parsed.roundBaselineDirtyFiles) ||
+        !parsed.roundBaselineDirtyFiles.every((p) => typeof p === 'string'))) ||
+    (parsed.verifyDirtyFiles !== undefined &&
+      (!Array.isArray(parsed.verifyDirtyFiles) ||
+        !parsed.verifyDirtyFiles.every((p) => typeof p === 'string'))) ||
+    (parsed.forcedRuns !== undefined &&
+      (!Array.isArray(parsed.forcedRuns) || !parsed.forcedRuns.every(isForcedRunShape))) ||
+    (parsed.configSnapshot !== undefined &&
+      (!parsed.configSnapshot ||
+        typeof parsed.configSnapshot !== 'object' ||
+        !Array.isArray(parsed.configSnapshot.verifyCommands) ||
+        !parsed.configSnapshot.verifyCommands.every((c) => typeof c === 'string') ||
+        typeof parsed.configSnapshot.allowEmptyVerify !== 'boolean' ||
+        !Number.isInteger(parsed.configSnapshot.maxFixerFiles) ||
+        parsed.configSnapshot.maxFixerFiles < 1))
   ) {
     return { status: 'corrupt', error: 'DISPATCH-STATE.json failed schema validation' };
   }
@@ -295,10 +367,10 @@ export function saveDispatchState(stateFilePath: string, state: DispatchLoopStat
   if (existing.status === 'ok') {
     const diskSeq = existing.state.stateSeq ?? 0;
     const callerSeq = state.stateSeq ?? 0;
-    if (callerSeq < diskSeq) {
+    if (callerSeq !== diskSeq) {
       releaseLock();
       throw new Error(
-        `Concurrent state modification detected (expected stateSeq >= ${diskSeq}, got ${callerSeq})`,
+        `Concurrent state modification detected (expected stateSeq === ${diskSeq}, got ${callerSeq})`,
       );
     }
   }
@@ -530,6 +602,8 @@ export function retryFailedStep(
  * Even when `zeroWarning: true`, Round 2+ out-of-scope findings (including `critical`
  * and `warning`) are routed to `backlogFindings` for post-loop tracking and do NOT
  * block `CONVERGED` (gate & stall evaluate `inScope` findings only).
+ * Exception: when `driftCount > 0` (`driftDetected: true` on parsed/in-scope findings),
+ * the round escalates fail-closed to `ESCALATED` rather than converging.
  */
 export function evaluateRound(
   state: DispatchLoopState,

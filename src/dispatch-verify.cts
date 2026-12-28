@@ -701,7 +701,7 @@ export function revertWriteRoleGuard(guard: WriteRoleGuard): boolean {
 }
 
 const EXPORT_SIGNATURE_RE =
-  /^[+-]?\s*(?:export\s+(?:default\b|\*|\{|(?:declare|abstract|async)\s+|(?:function|class|interface|type|const|let|var|enum)\b)|(?:module\.)?exports(?:\.[A-Za-z_$][\w$]*)?\s*=)/;
+  /^[+-]?\s*(?:export\s*(?:=|default\b|\*|\{|(?:declare|abstract|async)\s+|(?:function|class|interface|type|const|let|var|enum)\b)|(?:module\.)?exports(?:\.[A-Za-z_$][\w$]*)?\s*=)/;
 
 /**
  * Detect unrequested `export` signature changes in source files outside `allowedApiFiles`
@@ -835,7 +835,8 @@ export function restoreFromSnapshotDir(
           restored.push(item.relPath);
         }
       }
-    } catch {
+    } catch (restoreErr) {
+      const rollbackErrors: string[] = [];
       for (let i = rollback.length - 1; i >= 0; i -= 1) {
         const rb = rollback[i];
         try {
@@ -845,14 +846,25 @@ export function restoreFromSnapshotDir(
           } else if (!rb.existed && fs.existsSync(rb.targetPath)) {
             fs.unlinkSync(rb.targetPath);
           }
-        } catch {
-          // best-effort rollback on failed Pass 2
+        } catch (rbErr) {
+          rollbackErrors.push(
+            `${rb.targetPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`,
+          );
         }
+      }
+      if (rollbackErrors.length > 0) {
+        const baseMsg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+        throw new Error(
+          `restoreFromSnapshotDir failed (${baseMsg}) and rollback failed (${rollbackErrors.join('; ')})`,
+        );
       }
       return { ok: false, restored: [] };
     }
     return { ok: true, restored };
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('restoreFromSnapshotDir failed')) {
+      throw err;
+    }
     return { ok: false, restored: [] };
   }
 }

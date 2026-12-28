@@ -390,10 +390,14 @@ function parseCurrentReviewFindings(reviewText) {
         if (!activeId)
             return;
         const prefix = prefixOfFindingId(activeId);
-        const norm = normalizeSeverity('', prefix);
-        const severity = norm.severity ?? 'warning';
         const body = bodyLines.join('\n').trim();
         const text = body.length > 0 ? body : activeTitle;
+        const declaredMatch = /(?:^|\s)(?:\[(BLOCKER|CRITICAL|WARNING|INFO|FATAL)\]|(?:\*\*Severity:\*\*|\bseverity\s*:)\s*([A-Za-z]+)\b)/i.exec(`${activeTitle}\n${body}`);
+        const declaredRaw = (declaredMatch?.[1] ?? declaredMatch?.[2] ?? '').trim();
+        const norm = normalizeSeverity(declaredRaw, prefix);
+        const prefixMismatchDrift = (prefix === 'WR' || prefix === 'IN') &&
+            /^(?:BLOCKER|CRITICAL)$/i.test(declaredRaw);
+        const severity = norm.drifted ? 'critical' : (norm.severity ?? 'warning');
         const firstCitation = (0, review_lane_runner_cjs_1.extractCitations)(text)[0];
         out.push({
             id: activeId,
@@ -407,8 +411,8 @@ function parseCurrentReviewFindings(reviewText) {
             ...(firstCitation ? { evidenceFile: firstCitation.path, evidenceLine: firstCitation.line } : {}),
             recurrence: 1,
             disposition: 'open',
-            driftDetected: norm.drifted,
-            driftFields: [],
+            driftDetected: norm.drifted || prefixMismatchDrift,
+            driftFields: norm.drifted || prefixMismatchDrift ? ['severity'] : [],
         });
     };
     for (const line of lines) {
@@ -642,8 +646,14 @@ function parsePlanIssuesToFindings(markdownText) {
         const driftFields = [];
         if (missingSeverity || norm.drifted)
             driftFields.push('severity');
+        const idPrefix = prefixOfFindingId(id);
+        if ((idPrefix === 'WR' || idPrefix === 'IN') && (rawSev === 'BLOCKER' || rawSev === 'CRITICAL')) {
+            if (!driftFields.includes('severity'))
+                driftFields.push('severity');
+        }
         if (missingDesc)
             driftFields.push('description');
+        const prefixSeverityDrift = driftFields.includes('severity');
         out.push({
             id,
             sourceKind: 'plan',
@@ -658,7 +668,7 @@ function parsePlanIssuesToFindings(markdownText) {
             description: desc,
             recurrence: 1,
             disposition: 'open',
-            driftDetected: norm.drifted || missingDesc || missingSeverity,
+            driftDetected: norm.drifted || missingDesc || missingSeverity || prefixSeverityDrift,
             driftFields,
         });
         current = null;
@@ -706,14 +716,24 @@ function parsePlanIssuesToFindings(markdownText) {
 function stripQuotedAndFencedLines(rawText) {
     const lines = rawText.replace(/\r\n|\r/g, '\n').split('\n');
     const kept = [];
-    let inFence = false;
+    let fenceChar = null;
     for (const line of lines) {
         const trimmed = line.trim();
-        if (/^```/.test(trimmed)) {
-            inFence = !inFence;
-            continue;
+        const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+        if (fenceMatch) {
+            const ch = fenceMatch[1][0];
+            if (fenceChar === null) {
+                fenceChar = ch;
+                continue;
+            }
+            if (fenceChar === ch) {
+                fenceChar = null;
+                continue;
+            }
         }
-        if (inFence)
+        if (fenceChar !== null)
+            continue;
+        if (/^(?: {4}|\t)/.test(line))
             continue;
         if (/^>/.test(trimmed))
             continue;
@@ -725,7 +745,8 @@ function hasExplicitPassMarker(mode, rawText) {
     const cleaned = stripQuotedAndFencedLines(rawText);
     if (!cleaned)
         return false;
-    if (/\b(?:NOT\s+(?:YET\s+)?PASSED|NOT\s+(?:YET\s+)?CLEAN|NEVER\s+PASSED|FAILED|FAILING|BLOCKERS?\s+REMAIN|STILL\s+BROKEN|BUT\s+NOW|NO\s+LONGER|UNRESOLVED)\b/i.test(cleaned) ||
+    if (/\b(?:NOT\s+(?:YET\s+)?PASSED|NOT\s+(?:YET\s+)?CLEAN|NEVER\s+PASSED|FAILED|FAILING|BLOCKERS?\s+REMAIN|ISSUES?\s+REMAIN|STILL\s+BROKEN|BUT\s+NOW|NO\s+LONGER|UNRESOLVED)\b/i.test(cleaned) ||
+        /(?:^|\n)\s*(?:CRITICAL|BLOCKER)\s*:/i.test(cleaned) ||
         /(?:PASSED|CLEAN|LGTM)\s*\?/i.test(cleaned)) {
         return false;
     }
@@ -735,15 +756,20 @@ function hasExplicitPassMarker(mode, rawText) {
         .filter((l) => l.length > 0 && !/^<!--.*-->$/.test(l));
     if (lines.length === 0)
         return false;
-    const exactLineRe = mode === 'plan-check'
-        ? /^(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES|status:\s*(?:passed|clean))\.?$/i
-        : /^(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM|status:\s*(?:clean|passed))\.?$/i;
-    const headingRe = mode === 'plan-check' ? /^##\s*Result\s*$/i : /^##\s*(?:Result|Summary)\s*$/i;
+    const headingPassRe = mode === 'plan-check'
+        ? /^(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES)\.?$/i
+        : /^(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\.?$/i;
+    const statusMetaRe = /^status:\s*(?:passed|clean)\.?$/i;
+    const headingRe = mode === 'plan-check' ? /^##\s*Result\s*$/i : /^##\s*Summary\s*$/i;
     for (let i = 0; i < lines.length; i += 1) {
-        if (exactLineRe.test(lines[i])) {
-            return true;
+        if (statusMetaRe.test(lines[i])) {
+            const prevQuote = i > 0 && /^["'`]+$/.test(lines[i - 1]);
+            const nextQuote = i + 1 < lines.length && /^["'`]+$/.test(lines[i + 1]);
+            if (!prevQuote && !nextQuote) {
+                return true;
+            }
         }
-        if (headingRe.test(lines[i]) && i + 1 < lines.length && exactLineRe.test(lines[i + 1])) {
+        if (headingRe.test(lines[i]) && i + 1 < lines.length && headingPassRe.test(lines[i + 1])) {
             return true;
         }
     }

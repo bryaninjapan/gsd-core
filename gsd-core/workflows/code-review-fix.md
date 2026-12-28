@@ -74,16 +74,25 @@ for arg in "$@"; do
 done
 ```
 
-**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Check `workflow.dispatch_loop.enabled` (fail-closed on config error):
+**Code review config gate (before dispatch-loop):**
+```bash
+: "${GSD_WS?}"
+CODE_REVIEW_ENABLED=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "true")
+```
+If `CODE_REVIEW_ENABLED` is not `"true"`, skip code review fix (`Code review fix skipped (code-review capability inactive)`) and exit workflow before dispatching.
+
+**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Check `workflow.dispatch_loop.enabled` (fail-closed on config error or malformed non-boolean value):
 ```bash
 : "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "ERROR: failed to read workflow.dispatch_loop.enabled" >&2; exit 1; }
+case "$DISPATCH_LOOP" in true|false) ;; *) echo "ERROR: malformed workflow.dispatch_loop.enabled=${DISPATCH_LOOP}" >&2; exit 1 ;; esac
 ```
-When `"true"`, execute:
+When `"true"`, normalize `PHASE_NUMBER` and execute (fail-closed if `dispatch-loop run` fails without producing `DISPATCH-STATE.json`):
 ```bash
+PHASE_NUMBER="${PHASE_NUMBER:-${PHASE_ARG:-${PADDED_PHASE:-}}}"
 AUTO_FLAG=""; if [ "$AUTO_MODE" = "true" ]; then AUTO_FLAG="--auto"; fi
-: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_NUMBER}" --kind code ${AUTO_FLAG} ${GSD_WS:+--ws=${GSD_WS##* }}
+: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_NUMBER}" --kind code ${AUTO_FLAG} ${GSD_WS:+--ws=${GSD_WS##* }} || { [ -f "${PHASE_DIR}/DISPATCH-STATE.json" ] || { echo "ERROR: dispatch-loop run failed without DISPATCH-STATE.json" >&2; exit 1; }; }
 ```
-Present the resulting `DISPATCH-STATE.json` summary (`CONVERGED` / `ESCALATED` / `CONFLICT`), resolve escalations via `dispatch-loop resolve`, and **exit the workflow immediately** (do not continue to the standard manual fixer flow below). When `"false"`, continue with the standard flow below.
+Present the resulting `DISPATCH-STATE.json` summary (`CONVERGED` / `ESCALATED` / `CONFLICT`): only `CONVERGED` or `ESCALATED_PROCEEDED` may proceed; `ESCALATED` or `CONFLICT` must NOT proceed automatically and must be resolved via `dispatch-loop resolve`. **Exit the workflow immediately** (do not continue to the standard manual fixer flow below). When `"false"`, continue with the standard flow below.
 
 Compute scope variable:
 

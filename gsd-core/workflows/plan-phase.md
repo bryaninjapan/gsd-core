@@ -1081,16 +1081,19 @@ When the planner returns `## ⚠ Source Audit: Unplanned Items Found`, items fro
 
 ## 10. Spawn gsd-plan-checker Agent
 
-**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Before spawning `gsd-plan-checker` manually, check `workflow.dispatch_loop.enabled` (fail-closed on config error):
+**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Before spawning `gsd-plan-checker` manually, check `workflow.dispatch_loop.enabled` (fail-closed on config error or malformed non-boolean value):
 ```bash
 : "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "ERROR: failed to read workflow.dispatch_loop.enabled" >&2; exit 1; }
+case "$DISPATCH_LOOP" in true|false) ;; *) echo "ERROR: malformed workflow.dispatch_loop.enabled=${DISPATCH_LOOP}" >&2; exit 1 ;; esac
 ```
-When `DISPATCH_LOOP` is `"true"`, execute:
+When `DISPATCH_LOOP` is `"true"`, normalize `AUTO_MODE` / `PHASE_NUMBER` and execute (fail-closed if `dispatch-loop run` fails without producing `DISPATCH-STATE.json`):
 ```bash
-AUTO_FLAG=""; if [ "${AUTO_MODE:-false}" = "true" ]; then AUTO_FLAG="--auto"; fi
-: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_NUMBER}" --kind plan ${AUTO_FLAG} ${GSD_WS:+--ws=${GSD_WS##* }}
+PHASE_NUMBER="${PHASE_NUMBER:-${phase_number:-}}"
+AUTO_MODE="${AUTO_MODE:-false}"; case " $ARGUMENTS " in *" --auto "*) AUTO_MODE=true ;; esac
+AUTO_FLAG=""; if [ "$AUTO_MODE" = "true" ]; then AUTO_FLAG="--auto"; fi
+: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_NUMBER}" --kind plan ${AUTO_FLAG} ${GSD_WS:+--ws=${GSD_WS##* }} || { [ -f "${PHASE_DIR}/DISPATCH-STATE.json" ] || { echo "ERROR: dispatch-loop run failed without DISPATCH-STATE.json" >&2; exit 1; }; }
 ```
-Then **stop the manual checker/reviser loop below** (do not double-run). If `DISPATCH-STATE.json` reports `CONVERGED` or `ESCALATED_PROCEEDED`, proceed to completion; if `ESCALATED` or `CONFLICT`, present the recorded reason/conflict to the user and resolve via `dispatch-loop resolve`. When `DISPATCH_LOOP` is `"false"`, continue with the standard flow below.
+Then **stop the manual checker/reviser loop below** (do not double-run). If `DISPATCH-STATE.json` reports `CONVERGED` or `ESCALATED_PROCEEDED`, proceed to completion; if `ESCALATED` or `CONFLICT`, do NOT proceed automatically — present the recorded reason/conflict to the user and resolve via `dispatch-loop resolve`. When `DISPATCH_LOOP` is `"false"`, continue with the standard flow below.
 
 Run `gsd-core/workflows/plan-phase/steps/threat-id-check.md` § After planning before each checker spawn.
 

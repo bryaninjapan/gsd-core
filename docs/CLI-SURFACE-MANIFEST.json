@@ -1157,6 +1157,7 @@
         "action": "value",
         "auto": "boolean",
         "force": "boolean",
+        "force-reason": "value",
         "json": "boolean",
         "kind": "value",
         "phase": "value",

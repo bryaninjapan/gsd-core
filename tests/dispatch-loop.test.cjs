@@ -388,5 +388,39 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     const saved = loadDispatchStateStrict(seqPath).state;
     saveDispatchState(seqPath, saved);
     assert.throws(() => saveDispatchState(seqPath, { ...saved, stateSeq: 1 }), /Concurrent state modification/);
+
+    // DEBT-02: loadDispatchStateStrict rejects malformed finding/conflict/arbitration/reason/maxRounds/forcedRuns
+    const fs = require('node:fs');
+    const corruptCases = [
+      { ...saved, maxRounds: 99 },
+      { ...saved, escalationReason: 123 },
+      { ...saved, failureReason: { msg: 'bad' } },
+      { ...saved, pendingConflict: { dimension: 'd', target: 't', requiredProperty: 'r' } },
+      { ...saved, arbitrationHistory: [{ timestamp: '', action: 'bad', reason: 'r' }] },
+      { ...saved, activeFindings: [{ ...makeFinding({ id: '' }) }] },
+      { ...saved, activeFindings: [{ ...makeFinding({ description: '' }) }] },
+      { ...saved, activeFindings: [{ ...makeFinding({ preDowngradeSeverity: 'bogus' }) }] },
+      { ...saved, activeFindings: [{ ...makeFinding({ recurrence: 0 }) }] },
+      { ...saved, activeFindings: [{ ...makeFinding({ driftDetected: 'yes' }) }] },
+      { ...saved, roundBaselineDirtyFiles: [123] },
+      { ...saved, verifyDirtyFiles: [123] },
+      { ...saved, forcedRuns: [{ timestamp: '2026-12-29T00:00:00Z', mode: 'plan-check', reason: '' }] },
+    ];
+    for (let idx = 0; idx < corruptCases.length; idx += 1) {
+      const badPath = path.join(tmpDir, `corrupt-${idx}.json`);
+      fs.writeFileSync(badPath, JSON.stringify(corruptCases[idx]));
+      assert.equal(loadDispatchStateStrict(badPath).status, 'corrupt', `corrupt case ${idx} should fail strict load`);
+    }
+
+    const validExtraPath = path.join(tmpDir, 'valid-extra.json');
+    fs.writeFileSync(
+      validExtraPath,
+      JSON.stringify({
+        ...saved,
+        roundBaselineDirtyFiles: ['src/dirty.ts'],
+        forcedRuns: [{ timestamp: '2026-12-29T00:00:00Z', mode: 'code-review', reason: 'manual-force-cli' }],
+      }),
+    );
+    assert.equal(loadDispatchStateStrict(validExtraPath).status, 'ok');
   });
 });

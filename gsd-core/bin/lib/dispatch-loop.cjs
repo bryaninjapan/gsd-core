@@ -3,6 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.MAX_DISPATCH_ROUNDS = void 0;
 exports.createInitialLoopState = createInitialLoopState;
 exports.loadDispatchStateStrict = loadDispatchStateStrict;
 exports.saveDispatchState = saveDispatchState;
@@ -22,6 +23,7 @@ const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
 const dispatch_contract_cjs_1 = require("./dispatch-contract.cjs");
 const shell_command_projection_cjs_1 = require("./shell-command-projection.cjs");
+exports.MAX_DISPATCH_ROUNDS = 10;
 const DEFAULT_CONFIG = {
     maxRounds: 3,
     zeroWarning: false,
@@ -71,11 +73,42 @@ function isFindingShape(v) {
     if (!v || typeof v !== 'object')
         return false;
     const f = v;
+    const validSev = (s) => s === 'critical' || s === 'warning' || s === 'info';
     return (typeof f.id === 'string' &&
+        f.id.trim().length > 0 &&
         typeof f.dimension === 'string' &&
         f.dimension.trim().length > 0 &&
+        typeof f.description === 'string' &&
+        f.description.trim().length > 0 &&
         (f.sourceKind === 'plan' || f.sourceKind === 'code') &&
-        (f.severity === 'critical' || f.severity === 'warning' || f.severity === 'info'));
+        validSev(f.severity) &&
+        validSev(f.preDowngradeSeverity) &&
+        typeof f.recurrence === 'number' &&
+        Number.isInteger(f.recurrence) &&
+        f.recurrence >= 1 &&
+        typeof f.driftDetected === 'boolean');
+}
+const VALID_ARBITRATION_ACTIONS = new Set(['proceed', 'adjust', 'resolve_conflict', 'escalate']);
+function isArbitrationEntryShape(v) {
+    if (!v || typeof v !== 'object')
+        return false;
+    const e = v;
+    return (typeof e.timestamp === 'string' &&
+        e.timestamp.trim().length > 0 &&
+        typeof e.action === 'string' &&
+        VALID_ARBITRATION_ACTIONS.has(e.action) &&
+        typeof e.reason === 'string' &&
+        (e.resolution === undefined || typeof e.resolution === 'string'));
+}
+function isForcedRunShape(v) {
+    if (!v || typeof v !== 'object')
+        return false;
+    const r = v;
+    return (typeof r.timestamp === 'string' &&
+        r.timestamp.trim().length > 0 &&
+        (r.mode === 'plan-check' || r.mode === 'code-review') &&
+        typeof r.reason === 'string' &&
+        r.reason.trim().length > 0);
 }
 function loadDispatchStateStrict(stateFilePath) {
     if (!node_fs_1.default.existsSync(stateFilePath)) {
@@ -102,6 +135,7 @@ function loadDispatchStateStrict(stateFilePath) {
         parsed.iteration < 0 ||
         !Number.isInteger(parsed.maxRounds) ||
         parsed.maxRounds < 1 ||
+        parsed.maxRounds > exports.MAX_DISPATCH_ROUNDS ||
         !Number.isInteger(parsed.retryCount) ||
         parsed.retryCount < 0 ||
         !Number.isInteger(parsed.maxTotalRetries) ||
@@ -120,7 +154,11 @@ function loadDispatchStateStrict(stateFilePath) {
             (typeof parsed.pendingConflict !== 'object' ||
                 typeof parsed.pendingConflict.dimension !== 'string' ||
                 typeof parsed.pendingConflict.target !== 'string' ||
-                typeof parsed.pendingConflict.requiredProperty !== 'string')) ||
+                typeof parsed.pendingConflict.requiredProperty !== 'string' ||
+                typeof parsed.pendingConflict.conflictsWith !== 'string' ||
+                typeof parsed.pendingConflict.alternatives !== 'string')) ||
+        (parsed.escalationReason !== null && typeof parsed.escalationReason !== 'string') ||
+        (parsed.failureReason !== null && typeof parsed.failureReason !== 'string') ||
         (parsed.stateSeq !== undefined && (!Number.isInteger(parsed.stateSeq) || parsed.stateSeq < 1)) ||
         !Array.isArray(parsed.round1Findings) ||
         !parsed.round1Findings.every(isFindingShape) ||
@@ -129,6 +167,7 @@ function loadDispatchStateStrict(stateFilePath) {
         !Array.isArray(parsed.backlogFindings) ||
         !parsed.backlogFindings.every(isFindingShape) ||
         !Array.isArray(parsed.arbitrationHistory) ||
+        !parsed.arbitrationHistory.every(isArbitrationEntryShape) ||
         (parsed.verifySkipped !== undefined && typeof parsed.verifySkipped !== 'boolean') ||
         (parsed.verify_skipped !== undefined && typeof parsed.verify_skipped !== 'boolean') ||
         (parsed.verifySkipped !== undefined &&
@@ -136,7 +175,23 @@ function loadDispatchStateStrict(stateFilePath) {
             parsed.verifySkipped !== parsed.verify_skipped) ||
         (parsed.expectedDirtyFiles !== undefined &&
             (!Array.isArray(parsed.expectedDirtyFiles) ||
-                !parsed.expectedDirtyFiles.every((p) => typeof p === 'string')))) {
+                !parsed.expectedDirtyFiles.every((p) => typeof p === 'string'))) ||
+        (parsed.roundBaselineDirtyFiles !== undefined &&
+            (!Array.isArray(parsed.roundBaselineDirtyFiles) ||
+                !parsed.roundBaselineDirtyFiles.every((p) => typeof p === 'string'))) ||
+        (parsed.verifyDirtyFiles !== undefined &&
+            (!Array.isArray(parsed.verifyDirtyFiles) ||
+                !parsed.verifyDirtyFiles.every((p) => typeof p === 'string'))) ||
+        (parsed.forcedRuns !== undefined &&
+            (!Array.isArray(parsed.forcedRuns) || !parsed.forcedRuns.every(isForcedRunShape))) ||
+        (parsed.configSnapshot !== undefined &&
+            (!parsed.configSnapshot ||
+                typeof parsed.configSnapshot !== 'object' ||
+                !Array.isArray(parsed.configSnapshot.verifyCommands) ||
+                !parsed.configSnapshot.verifyCommands.every((c) => typeof c === 'string') ||
+                typeof parsed.configSnapshot.allowEmptyVerify !== 'boolean' ||
+                !Number.isInteger(parsed.configSnapshot.maxFixerFiles) ||
+                parsed.configSnapshot.maxFixerFiles < 1))) {
         return { status: 'corrupt', error: 'DISPATCH-STATE.json failed schema validation' };
     }
     return { status: 'ok', state: parsed };
@@ -219,9 +274,9 @@ function saveDispatchState(stateFilePath, state) {
     if (existing.status === 'ok') {
         const diskSeq = existing.state.stateSeq ?? 0;
         const callerSeq = state.stateSeq ?? 0;
-        if (callerSeq < diskSeq) {
+        if (callerSeq !== diskSeq) {
             releaseLock();
-            throw new Error(`Concurrent state modification detected (expected stateSeq >= ${diskSeq}, got ${callerSeq})`);
+            throw new Error(`Concurrent state modification detected (expected stateSeq === ${diskSeq}, got ${callerSeq})`);
         }
     }
     const nextState = {
@@ -433,6 +488,8 @@ function retryFailedStep(state, targetStep) {
  * Even when `zeroWarning: true`, Round 2+ out-of-scope findings (including `critical`
  * and `warning`) are routed to `backlogFindings` for post-loop tracking and do NOT
  * block `CONVERGED` (gate & stall evaluate `inScope` findings only).
+ * Exception: when `driftCount > 0` (`driftDetected: true` on parsed/in-scope findings),
+ * the round escalates fail-closed to `ESCALATED` rather than converging.
  */
 function evaluateRound(state, rawFindings, opts = {}) {
     if (state.state !== 'EVALUATING') {

@@ -602,7 +602,7 @@ function revertWriteRoleGuard(guard) {
     const targets = touched.filter((f) => !baselineSet.has(comparableRelPath(f)));
     return scopedRevertFiles(guard, targets, porcelain.untracked);
 }
-const EXPORT_SIGNATURE_RE = /^[+-]?\s*(?:export\s+(?:default\b|\*|\{|(?:declare|abstract|async)\s+|(?:function|class|interface|type|const|let|var|enum)\b)|(?:module\.)?exports(?:\.[A-Za-z_$][\w$]*)?\s*=)/;
+const EXPORT_SIGNATURE_RE = /^[+-]?\s*(?:export\s*(?:=|default\b|\*|\{|(?:declare|abstract|async)\s+|(?:function|class|interface|type|const|let|var|enum)\b)|(?:module\.)?exports(?:\.[A-Za-z_$][\w$]*)?\s*=)/;
 /**
  * Detect unrequested `export` signature changes in source files outside `allowedApiFiles`
  * (where `allowedApiFiles` is derived solely from open `critical` findings targeting those files).
@@ -724,7 +724,8 @@ function restoreFromSnapshotDir(repoRoot, snapshotDir) {
                 }
             }
         }
-        catch {
+        catch (restoreErr) {
+            const rollbackErrors = [];
             for (let i = rollback.length - 1; i >= 0; i -= 1) {
                 const rb = rollback[i];
                 try {
@@ -736,15 +737,22 @@ function restoreFromSnapshotDir(repoRoot, snapshotDir) {
                         node_fs_1.default.unlinkSync(rb.targetPath);
                     }
                 }
-                catch {
-                    // best-effort rollback on failed Pass 2
+                catch (rbErr) {
+                    rollbackErrors.push(`${rb.targetPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
                 }
+            }
+            if (rollbackErrors.length > 0) {
+                const baseMsg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+                throw new Error(`restoreFromSnapshotDir failed (${baseMsg}) and rollback failed (${rollbackErrors.join('; ')})`);
             }
             return { ok: false, restored: [] };
         }
         return { ok: true, restored };
     }
-    catch {
+    catch (err) {
+        if (err instanceof Error && err.message.startsWith('restoreFromSnapshotDir failed')) {
+            throw err;
+        }
         return { ok: false, restored: [] };
     }
 }

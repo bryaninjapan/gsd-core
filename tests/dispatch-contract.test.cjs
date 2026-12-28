@@ -394,6 +394,7 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     const {
       parseCheckOutput,
       parsePlanIssuesToFindings,
+      parseCurrentReviewFindings,
       deduplicateCrossFormatFindings,
     } = require('../gsd-core/bin/lib/dispatch-contract.cjs');
 
@@ -463,5 +464,64 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     assert.equal(inPlanFatal.length, 1);
     assert.equal(inPlanFatal[0].severity, 'critical');
     assert.equal(inPlanFatal[0].driftDetected, true);
+
+    // DEBT-04: Strict PASSED header-adjacent contract, ~~~ / 4-space code blocks, multi-line contradictions, prefix-mismatch drift
+    assert.equal(parseCheckOutput('plan-check', 'PASSED').ok, false);
+    assert.equal(parseCheckOutput('code-review', 'PASSED').ok, false);
+    assert.equal(parseCheckOutput('code-review', '## Result\nPASSED\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '~~~\n## Result\nPASSED\n~~~\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '    ## Result\n    PASSED\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '"\nstatus: passed\n"').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '## Result\nPASSED\nBLOCKERS REMAIN').ok, false);
+    assert.equal(parseCheckOutput('code-review', '## Summary\nNo issues found.\nCRITICAL: leaked secret').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '## Result\n\nPASSED\n').explicitPass, true);
+    assert.equal(parseCheckOutput('code-review', '## Summary\n\nNo issues found.\n').explicitPass, true);
+    assert.equal(parseCheckOutput('plan-check', 'status: passed\n').explicitPass, true);
+
+    // Prefix-vs-severity mismatch (WR-* / IN-* declared CRITICAL/BLOCKER) flagged as drift
+    const wrCritPlan = parsePlanIssuesToFindings('## Issues\n- id: WR-01\n  severity: CRITICAL\n  plan: 04-01\n  description: Drift\n');
+    assert.equal(wrCritPlan[0].driftDetected, true);
+    assert.ok(wrCritPlan[0].driftFields.includes('severity'));
+
+    const wrCritCode = parseCurrentReviewFindings('### WR-02: [BLOCKER] Mismatched prefix\nsrc/x.ts:1 problem\n');
+    assert.equal(wrCritCode[0].driftDetected, true);
+    assert.ok(wrCritCode[0].driftFields.includes('severity'));
+
+    // loadOpenFindingsWithHistory ledger regression for WR-01/IN-01 + FATAL
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const { loadOpenFindingsWithHistory } = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+    const histPhaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-hist-'));
+    try {
+      fs.writeFileSync(
+        path.join(histPhaseDir, '04-REVIEW.md'),
+        [
+          '---',
+          'status: issues_found',
+          '---',
+          '### WR-01: Warning item',
+          '**Severity:** warning',
+          'src/w.ts:1 minor',
+          '',
+          '### IN-01: Info item',
+          '**Severity:** info',
+          'src/i.ts:2 note',
+          '',
+          '### WR-02: Fatal drift item',
+          '**Severity:** FATAL',
+          'src/f.ts:3 crash',
+          '',
+        ].join('\n'),
+      );
+      const loadedHist = loadOpenFindingsWithHistory(histPhaseDir);
+      assert.equal(loadedHist.ok, true);
+      assert.ok(loadedHist.findings.some((f) => f.id === 'WR-01' && f.severity === 'warning'));
+      assert.ok(loadedHist.findings.some((f) => f.id === 'IN-01' && f.severity === 'info'));
+      const wr02 = loadedHist.findings.find((f) => f.id === 'WR-02');
+      assert.ok(wr02 && wr02.severity === 'critical' && wr02.driftDetected === true);
+    } finally {
+      cleanup(histPhaseDir);
+    }
   });
 });

@@ -164,5 +164,43 @@ describe('dispatch-cli (WIRE-01)', () => {
     const reviewsAfter = fs.readFileSync(path.join(phaseDir, 'REVIEWS.md'), 'utf8');
     assert.match(reviewsAfter, /- \[x\] REVISION_CONFLICT scope\/03-01 — required_property: Prop A/);
     assert.match(reviewsAfter, /- \[ \] REVISION_CONFLICT scope\/03-01 — required_property: Other/);
+
+    // DEBT-05: Missing or unmatched --slot fails non-silently
+    const missingSlot = await runGsdToolsAsync(
+      'dispatch-loop resolve --phase 3 --action conflict --slot NONEXISTENT.md --resolution "ok"',
+      tmpDir,
+    );
+    assert.equal(missingSlot.success, false);
+    const unmatchedSlot = await runGsdToolsAsync(
+      'dispatch-loop resolve --phase 3 --action conflict --slot REVIEWS.md --resolution "ok"',
+      tmpDir,
+    );
+    assert.equal(unmatchedSlot.success, false);
+    const unmatchedDefaultSlot = await runGsdToolsAsync(
+      'dispatch-loop resolve --phase 3 --action conflict --resolution "ok"',
+      tmpDir,
+    );
+    assert.equal(unmatchedDefaultSlot.success, false);
+
+    // DEBT-05: Non-CONVERGED CLI run exits non-zero (disabled without --force)
+    const nonConv = await runGsdToolsAsync('dispatch-loop run --phase 3 --kind plan', tmpDir);
+    assert.equal(nonConv.success, false);
+
+    // DEBT-05: Phase ambiguity fails cleanly
+    fs.mkdirSync(path.join(tmpDir, '.planning', 'phases', '03-ambig'), { recursive: true });
+    const ambig = await runGsdToolsAsync('dispatch-loop status --phase 3', tmpDir);
+    assert.equal(ambig.success, false);
+    assert.match(ambig.error, /ambiguous phase/);
+
+    // DEBT-01: Workflow wiring invariants in plan-phase.md, code-review.md, code-review-fix.md
+    const wfRoot = path.resolve(__dirname, '..', 'gsd-core', 'workflows');
+    for (const wfName of ['plan-phase.md', 'code-review.md', 'code-review-fix.md']) {
+      const wfText = fs.readFileSync(path.join(wfRoot, wfName), 'utf8');
+      assert.match(wfText, /malformed workflow\.dispatch_loop\.enabled/);
+      assert.match(wfText, /dispatch-loop run failed without DISPATCH-STATE\.json/);
+      assert.match(wfText, /ESCALATED.*CONFLICT.*must NOT proceed|ESCALATED.*CONFLICT.*do NOT proceed/i);
+    }
+    const fixWf = fs.readFileSync(path.join(wfRoot, 'code-review-fix.md'), 'utf8');
+    assert.ok(fixWf.indexOf('workflow.code_review') < fixWf.indexOf('dispatch-loop run'));
   });
 });
