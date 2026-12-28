@@ -76,6 +76,13 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     assert.equal(badSnap.ok, false);
     assert.match(badSnap.error, /must be gitignored/);
 
+    const badExtra = prepareWriteRoleGuard(tmpDir, {
+      allowedPaths: ['README.md'],
+      extraProtectedPaths: ['../outside.txt'],
+    });
+    assert.equal(badExtra.ok, false);
+    assert.match(badExtra.error, /escapes repoRoot/);
+
     fs.writeFileSync(path.join(tmpDir, 'dirty.txt'), 'uncommitted\n');
     const prep = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true });
     assert.equal(prep.ok, false);
@@ -120,11 +127,11 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     const a1 = auditWriteRoleRound(r1.guard);
     assert.equal(a1.ok, true);
 
-    // Round 2 allows Round 1's README.md via expectedDirtyFiles, rejects unexpected dirty files, and preserves Round 1 on revert
+    // Round 2 normalizes ./README.md, detects baseline re-modification against allowedPaths, and preserves Round 1 on revert
     const snapDir = path.join(tmpDir, '.planning', '.snap-backup');
     const r2 = prepareWriteRoleGuard(tmpDir, {
       maxFixerFiles: 1,
-      allowedPaths: ['README.md'],
+      allowedPaths: ['./README.md'],
       expectedDirtyFiles: a1.touchedFiles,
       snapshotDir: snapDir,
     });
@@ -159,6 +166,14 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     fs.writeFileSync(manifestPath, JSON.stringify(origManifest));
     const firstKey = origManifest.entries.find((e) => e.relPath === 'README.md').key;
     fs.writeFileSync(path.join(snapDir, `${firstKey}.bak`), 'corrupted backup');
+    assert.equal(restoreFromSnapshotDir(tmpDir, snapDir).ok, false);
+
+    // Null hash in manifest must NOT bypass integrity check -> fail-closed
+    const nullHashManifest = {
+      ...origManifest,
+      entries: origManifest.entries.map((e) => (e.relPath === 'README.md' ? { ...e, hash: null } : e)),
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(nullHashManifest));
     assert.equal(restoreFromSnapshotDir(tmpDir, snapDir).ok, false);
   });
 });

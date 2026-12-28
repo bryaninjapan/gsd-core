@@ -70,6 +70,8 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     assert.equal(loadDispatchState(statePath), null);
     fs.writeFileSync(statePath, JSON.stringify({ ...st, maxRounds: 0 }));
     assert.equal(loadDispatchState(statePath), null);
+    fs.writeFileSync(statePath, JSON.stringify({ ...st, retryCount: -1 }));
+    assert.equal(loadDispatchState(statePath), null);
   });
 
   test('LOOP-03: zeroWarning enforces preDowngrade counts, stall detection, and cap escalation', () => {
@@ -284,15 +286,24 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     assert.equal(audited.state, 'ESCALATED');
     assert.match(audited.escalationReason, /Write-role audit violation/);
 
-    // Retry exhaustion -> ESCALATED
+    // Retry exhaustion -> ESCALATED + step-skipping guard (W2)
     let rf = createInitialLoopState('code-review', { maxTotalRetries: 1 });
     rf = startLoop(rf);
     rf = recordCheckOutcome(rf, { kind: 'dispatch_failed', slug: 'opencode', reason: 'timeout', detail: 't1' });
-    rf = retryFailedStep(rf, 'CHECKING');
+    assert.throws(() => retryFailedStep(rf, 'REVISING'), /failed step was CHECKING/);
+    rf = retryFailedStep(rf);
     assert.equal(rf.state, 'CHECKING');
     rf = recordCheckOutcome(rf, { kind: 'dispatch_failed', slug: 'opencode', reason: 'timeout', detail: 't2' });
-    rf = retryFailedStep(rf, 'CHECKING');
+    rf = retryFailedStep(rf);
     assert.equal(rf.state, 'ESCALATED');
+
+    // Duplicate IDs in same batch are deduplicated before counting (W3)
+    let dup = createInitialLoopState('code-review', { zeroWarning: true });
+    dup = startLoop(dup);
+    dup = recordCheckOutcome(dup, { kind: 'ok', slug: 'opencode' });
+    dup = evaluateRound(dup, [makeFinding({ id: 'CR-1' }), makeFinding({ id: 'CR-1' })]);
+    assert.equal(dup.openFindingIds.length, 1);
+    assert.equal(dup.prevIssueCount, 1);
 
     // Plan-check closed-scope exact stem + preDowngrade regression retention (WR-01, WR-02)
     let pl = createInitialLoopState('plan-check', { zeroWarning: true });

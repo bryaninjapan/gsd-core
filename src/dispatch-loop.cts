@@ -4,6 +4,7 @@ import type { DispatchStatus, NormalizedFinding } from './dispatch-contract.cjs'
 import {
   aggregateSeverityCounts,
   buildFindingAliasKey,
+  deduplicateCrossFormatFindings,
   trackFindingRecurrence,
 } from './dispatch-contract.cjs';
 import { retryRenameSync } from './shell-command-projection.cjs';
@@ -65,6 +66,7 @@ export interface DispatchLoopState {
   readonly arbitrationHistory: readonly ArbitrationEntry[];
   readonly escalationReason: string | null;
   readonly failureReason: string | null;
+  readonly failedStep: 'CHECKING' | 'REVISING' | null;
 }
 
 export interface ClosedScopeFilterResult {
@@ -116,6 +118,7 @@ export function createInitialLoopState(
     arbitrationHistory: [],
     escalationReason: null,
     failureReason: null,
+    failedStep: null,
   };
 }
 
@@ -138,17 +141,25 @@ export function loadDispatchState(stateFilePath: string): DispatchLoopState | nu
     if (
       parsed &&
       parsed.version === 1 &&
+      (parsed.mode === 'plan-check' || parsed.mode === 'code-review') &&
       VALID_LOOP_STATES.has(parsed.state) &&
       typeof parsed.iteration === 'number' &&
       parsed.iteration >= 0 &&
       typeof parsed.maxRounds === 'number' &&
       parsed.maxRounds >= 1 &&
+      typeof parsed.retryCount === 'number' &&
+      parsed.retryCount >= 0 &&
       typeof parsed.maxTotalRetries === 'number' &&
       parsed.maxTotalRetries >= 0 &&
+      typeof parsed.conflictCount === 'number' &&
+      parsed.conflictCount >= 0 &&
+      typeof parsed.recurrenceMap === 'object' &&
+      parsed.recurrenceMap !== null &&
       Array.isArray(parsed.openFindingIds) &&
       Array.isArray(parsed.round1Findings) &&
       Array.isArray(parsed.activeFindings) &&
-      Array.isArray(parsed.backlogFindings)
+      Array.isArray(parsed.backlogFindings) &&
+      Array.isArray(parsed.arbitrationHistory)
     ) {
       return parsed;
     }
@@ -309,6 +320,7 @@ export function startLoop(state: DispatchLoopState): DispatchLoopState {
     iteration: 1,
     escalationReason: null,
     failureReason: null,
+    failedStep: null,
   };
 }
 
@@ -323,22 +335,31 @@ export function recordCheckOutcome(
     return {
       ...state,
       state: 'FAILED',
+      failedStep: 'CHECKING',
       failureReason: `${status.reason}: ${status.detail}`,
     };
   }
   return {
     ...state,
     state: 'EVALUATING',
+    failedStep: null,
     failureReason: null,
   };
 }
 
 export function retryFailedStep(
   state: DispatchLoopState,
-  targetStep: 'CHECKING' | 'REVISING',
+  targetStep?: 'CHECKING' | 'REVISING',
 ): DispatchLoopState {
   if (state.state !== 'FAILED') {
     throw new Error(`Cannot retryFailedStep from state ${state.state}`);
+  }
+  const resumeStep = state.failedStep ?? targetStep;
+  if (!resumeStep) {
+    throw new Error('Cannot retryFailedStep: failedStep is unknown');
+  }
+  if (targetStep && state.failedStep && targetStep !== state.failedStep) {
+    throw new Error(`Cannot retryFailedStep into ${targetStep}; failed step was ${state.failedStep}`);
   }
   if (state.retryCount >= state.maxTotalRetries) {
     return {
@@ -349,8 +370,10 @@ export function retryFailedStep(
   }
   return {
     ...state,
-    state: targetStep,
+    state: resumeStep,
     retryCount: state.retryCount + 1,
+    failedStep: null,
+    failureReason: null,
   };
 }
 
@@ -367,10 +390,11 @@ export function evaluateRound(
     throw new Error(`Cannot evaluateRound from state ${state.state}`);
   }
 
+  const dedupedRaw = deduplicateCrossFormatFindings(rawFindings, []);
   const tracked =
     state.iteration <= 1
-      ? rawFindings.map((f) => ({ ...f, recurrence: f.recurrence || 1 }))
-      : trackFindingRecurrence(state.activeFindings, rawFindings);
+      ? dedupedRaw.map((f) => ({ ...f, recurrence: f.recurrence || 1 }))
+      : trackFindingRecurrence(state.activeFindings, dedupedRaw);
 
   const recurrenceMap: Record<string, number> = { ...state.recurrenceMap };
   for (const f of tracked) {
@@ -493,6 +517,7 @@ export function recordRevisionOutcome(
     return {
       ...state,
       state: 'FAILED',
+      failedStep: 'REVISING',
       failureReason: detail,
     };
   }
@@ -597,6 +622,8 @@ export function resolveEscalation(
     recurrenceMap: {},
     backlogFindings: [],
     escalationReason: null,
+    failureReason: null,
+    failedStep: null,
     arbitrationHistory: [
       ...state.arbitrationHistory,
       { timestamp, action: 'adjust', reason },
