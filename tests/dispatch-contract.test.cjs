@@ -1,0 +1,354 @@
+'use strict';
+
+const { describe, test, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createTempProject, cleanup } = require('./helpers.cjs');
+
+const {
+  normalizeSeverity,
+  detectFindingFieldDrift,
+  aggregateSeverityCounts,
+  buildFindingAliasKey,
+  deduplicateCrossFormatFindings,
+  mapLaneOutcomeToDispatchStatus,
+  trackFindingRecurrence,
+  loadOpenFindingsWithHistory,
+  verifyFindingEvidence,
+} = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+
+function makeFinding(overrides = {}) {
+  return {
+    id: 'CR-01',
+    sourceKind: 'code',
+    severity: 'critical',
+    preDowngradeSeverity: 'critical',
+    downgraded: false,
+    dimension: 'security',
+    description: 'src/auth.ts:12 missing token validation',
+    evidenceFile: 'src/auth.ts',
+    evidenceLine: 12,
+    recurrence: 1,
+    driftDetected: false,
+    driftFields: [],
+    ...overrides,
+  };
+}
+
+describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempProject();
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('CONT-01: normalizes plan-check and code-review severities and flags drift', () => {
+    assert.deepEqual(normalizeSeverity('BLOCKER'), { severity: 'critical', drifted: false, rawTerm: 'BLOCKER' });
+    assert.deepEqual(normalizeSeverity('WARNING'), { severity: 'warning', drifted: false, rawTerm: 'WARNING' });
+    assert.deepEqual(normalizeSeverity('INFO'), { severity: 'info', drifted: false, rawTerm: 'INFO' });
+    assert.deepEqual(normalizeSeverity('', 'CR'), { severity: 'critical', drifted: false, rawTerm: '' });
+    assert.deepEqual(normalizeSeverity('', 'BL'), { severity: 'critical', drifted: false, rawTerm: '' });
+    assert.deepEqual(normalizeSeverity('', 'WR'), { severity: 'warning', drifted: false, rawTerm: '' });
+    assert.deepEqual(normalizeSeverity('', 'IN'), { severity: 'info', drifted: false, rawTerm: '' });
+
+    const drifted = normalizeSeverity('HIGH');
+    assert.equal(drifted.severity, null);
+    assert.equal(drifted.drifted, true);
+
+    assert.deepEqual(
+      detectFindingFieldDrift({ finding: 'x', affected_field: 'y', suggested_fix: 'z', description: 'ok' }),
+      ['finding', 'affected_field', 'suggested_fix'],
+    );
+
+    const counts = aggregateSeverityCounts([
+      makeFinding({ severity: 'critical', preDowngradeSeverity: 'critical' }),
+      makeFinding({ id: 'WR-01', severity: 'warning', preDowngradeSeverity: 'critical', downgraded: true }),
+      makeFinding({ id: 'WR-02', severity: 'warning', preDowngradeSeverity: 'warning', driftDetected: true }),
+      makeFinding({ id: 'IN-01', severity: 'info', preDowngradeSeverity: 'warning', downgraded: true }),
+    ]);
+    assert.deepEqual(counts, {
+      criticalCount: 1,
+      warningCount: 2,
+      infoCount: 1,
+      total: 4,
+      driftCount: 1,
+      preDowngrade: {
+        criticalCount: 2,
+        warningCount: 2,
+        infoCount: 0,
+        total: 4,
+      },
+    });
+  });
+
+  test('CONT-01: deduplicates cross-format findings preferring ledger authority', () => {
+    const ledger = [
+      makeFinding({ id: 'CR-01', severity: 'critical', disposition: 'open' }),
+      makeFinding({ id: 'WR-01', severity: 'warning', evidenceFile: 'src/db.ts', dimension: 'correctness', disposition: 'open' }),
+    ];
+    const raw = [
+      makeFinding({ id: 'CR-01', severity: 'warning' }),
+      makeFinding({ id: 'RAW-99', severity: 'warning', evidenceFile: 'src/db.ts', dimension: 'correctness' }),
+      makeFinding({ id: 'RAW-100', severity: 'info', evidenceFile: 'src/ui.ts', dimension: 'quality' }),
+    ];
+
+    const merged = deduplicateCrossFormatFindings(raw, ledger);
+    assert.equal(merged.length, 3);
+    assert.equal(merged[0].severity, 'critical');
+    assert.equal(merged[2].id, 'RAW-100');
+  });
+
+  test('CONT-02: maps ok:true+stubbed, timeout, idle, non-zero exit, and empty output to dispatch_failed', () => {
+    const baseModel = { source: 'pinned', name: 'deepseek' };
+
+    const stubTimeout = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: true, stubbed: true, model: baseModel, reviewPath: '/tmp/r.md' },
+      { errorCode: 'ETIMEDOUT' },
+    );
+    assert.equal(stubTimeout.kind, 'dispatch_failed');
+    assert.equal(stubTimeout.reason, 'timeout');
+
+    const stubIdle = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: true, stubbed: true, model: baseModel },
+      { idleTimedOut: true },
+    );
+    assert.equal(stubIdle.kind, 'dispatch_failed');
+    assert.equal(stubIdle.reason, 'idle_timeout');
+
+    const stubExit = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: true, stubbed: true, model: baseModel },
+      { status: 2 },
+    );
+    assert.equal(stubExit.kind, 'dispatch_failed');
+    assert.equal(stubExit.reason, 'non_zero_exit');
+
+    const stubEmpty = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: true, stubbed: true, model: baseModel },
+      {},
+    );
+    assert.equal(stubEmpty.kind, 'dispatch_failed');
+    assert.equal(stubEmpty.reason, 'empty_output');
+
+    const unavail = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: false, stubbed: false, reason: 'binary_missing', model: baseModel },
+    );
+    assert.equal(unavail.kind, 'dispatch_failed');
+    assert.equal(unavail.reason, 'unavailable');
+
+    const clean = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: true, stubbed: false, model: baseModel, reviewPath: '/tmp/r.md' },
+      { reviewText: '## Review\nClean.' },
+    );
+    assert.equal(clean.kind, 'ok');
+
+    const partialTimeout = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: true, stubbed: false, model: baseModel, reviewPath: '/tmp/r.md' },
+      { errorCode: 'ETIMEDOUT', reviewText: 'partial output before kill' },
+    );
+    assert.equal(partialTimeout.kind, 'dispatch_failed');
+    assert.equal(partialTimeout.reason, 'timeout');
+
+    const partialNonZero = mapLaneOutcomeToDispatchStatus(
+      { slug: 'opencode', ok: true, stubbed: false, model: baseModel, reviewPath: '/tmp/r.md' },
+      { status: 1, reviewText: 'partial output before error' },
+    );
+    assert.equal(partialNonZero.kind, 'dispatch_failed');
+    assert.equal(partialNonZero.reason, 'non_zero_exit');
+  });
+
+  test('CONT-03: tracks recurrence across rounds via exact ID and conservative alias keys', () => {
+    const round1 = [
+      makeFinding({ id: 'CR-01', title: 'Missing auth check', description: 'src/auth.ts:10 missing auth check', evidenceFile: 'src/auth.ts', evidenceLine: 10, dimension: 'security' }),
+      makeFinding({ id: 'CR-02', title: 'Hardcoded secret leak', description: 'src/auth.ts:200 hardcoded api key', evidenceFile: 'src/auth.ts', evidenceLine: 200, dimension: 'security' }),
+      makeFinding({
+        id: 'P-01',
+        sourceKind: 'plan',
+        plan: '01-01',
+        dimension: 'coverage',
+        requiredProperty: 'CONT-01 covered by Task 1',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+    ];
+    const round2 = [
+      makeFinding({ id: 'CR-99', title: 'Unverified session token', description: 'src/auth.ts:14 unverified session', evidenceFile: 'src/auth.ts', evidenceLine: 14, dimension: 'security' }),
+      makeFinding({ id: 'CR-100', title: 'SQL injection vulnerability', description: 'src/auth.ts:240 unparameterized sql query', evidenceFile: 'src/auth.ts', evidenceLine: 240, dimension: 'security' }),
+      makeFinding({
+        id: 'P-99',
+        sourceKind: 'plan',
+        plan: '01-01',
+        dimension: 'coverage',
+        requiredProperty: 'CONT-01 covered by Task 1',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      makeFinding({ id: 'WR-05', severity: 'warning', evidenceFile: 'src/other.ts', dimension: 'quality' }),
+    ];
+
+    const tracked = trackFindingRecurrence(round1, round2);
+    assert.equal(tracked[0].recurrence, 2);
+    assert.equal(tracked[1].recurrence, 1);
+    assert.equal(tracked[2].recurrence, 2);
+    assert.equal(tracked[3].recurrence, 1);
+    assert.equal(buildFindingAliasKey(round1[0]), 'code:src/auth.ts:security');
+  });
+
+  test('CONT-03: loads open findings via review-history.cts (computeOpenFindings, computeIdSeed, checkReviewIds)', () => {
+    const phaseDir = path.join(tmpDir, '.planning', 'phases', '01-test');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(phaseDir, '01-REVIEW.pass-1.md'),
+      [
+        '---',
+        'status: issues_found',
+        '---',
+        '### CR-01: Token bug',
+        'src/auth.ts:10 missing check',
+        '',
+        '### WR-01: Edge case',
+        'src/auth.ts:25 unchecked null',
+        '',
+      ].join('\n'),
+    );
+    const currentReview = [
+      '---',
+      'status: issues_found',
+      '---',
+      '### WR-01: Edge case',
+      'src/auth.ts:25 unchecked null',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(phaseDir, '01-REVIEW.md'), currentReview);
+
+    const loaded = loadOpenFindingsWithHistory(phaseDir);
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.idSeed.CR, 1);
+    assert.equal(loaded.idSeed.WR, 1);
+    assert.equal(loaded.idCheck.ok, true);
+    assert.equal(loaded.findings.length, 2);
+    assert.deepEqual(loaded.findings.map((f) => f.id).sort(), ['CR-01', 'WR-01']);
+    assert.equal(loaded.findings.find((f) => f.id === 'CR-01').severity, 'critical');
+    assert.equal(loaded.findings.find((f) => f.id === 'WR-01').severity, 'warning');
+  });
+
+  test('CONT-03: verifies code citations and PLAN.md tasks with one-level downgrade preserving preDowngradeSeverity', () => {
+    const srcDir = path.join(tmpDir, 'src');
+    const phaseDir = path.join(tmpDir, '.planning', 'phases', '01-test');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'auth.ts'), 'line1\nline2\nline3\n');
+    fs.writeFileSync(path.join(phaseDir, '01-01-PLAN.md'), '<task><name>Task 1: Build contract</name></task>\n');
+
+    const validCode = verifyFindingEvidence(
+      makeFinding({ description: 'src/auth.ts:2 missing check', evidenceFile: 'src/auth.ts', evidenceLine: 2 }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(validCode.downgraded, false);
+    assert.equal(validCode.severity, 'critical');
+    assert.equal(validCode.evidenceStatus, 'verified');
+
+    const uncheckedCode = verifyFindingEvidence(
+      makeFinding({ description: 'src/auth.ts:2 missing check', evidenceFile: 'src/auth.ts', evidenceLine: 2 }),
+    );
+    assert.equal(uncheckedCode.downgraded, false);
+    assert.equal(uncheckedCode.evidenceStatus, 'unchecked');
+
+    const outOfRangeCode = verifyFindingEvidence(
+      makeFinding({ description: 'src/auth.ts:99 missing check', evidenceFile: 'src/auth.ts', evidenceLine: 99 }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(outOfRangeCode.downgraded, true);
+    assert.equal(outOfRangeCode.severity, 'warning');
+    assert.equal(outOfRangeCode.preDowngradeSeverity, 'critical');
+
+    const ungroundedWarn = verifyFindingEvidence(
+      makeFinding({
+        id: 'WR-02',
+        severity: 'warning',
+        preDowngradeSeverity: 'warning',
+        description: 'Consider naming this cleaner',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(ungroundedWarn.downgraded, true);
+    assert.equal(ungroundedWarn.severity, 'info');
+    assert.equal(ungroundedWarn.preDowngradeSeverity, 'warning');
+
+    const validPlan = verifyFindingEvidence(
+      makeFinding({
+        id: 'P-01',
+        sourceKind: 'plan',
+        plan: '01-01',
+        task: 'Task 1',
+        dimension: 'coverage',
+        requiredProperty: 'Task 1 exists',
+        description: 'Verified on disk',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { phaseDir },
+    );
+    assert.equal(validPlan.downgraded, false);
+
+    fs.writeFileSync(path.join(phaseDir, '01-10-PLAN.md'), '<task><name>Task 10: Other</name></task>\n');
+
+    const prefixCollisionPlan = verifyFindingEvidence(
+      makeFinding({
+        id: 'P-03',
+        sourceKind: 'plan',
+        plan: '01-1',
+        task: 'Task 1',
+        dimension: 'coverage',
+        requiredProperty: 'Task 1 exists',
+        description: 'Should not match 01-10-PLAN.md or Task 10',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { phaseDir },
+    );
+    assert.equal(prefixCollisionPlan.downgraded, true);
+    assert.equal(prefixCollisionPlan.severity, 'warning');
+
+    const taskBoundaryCollision = verifyFindingEvidence(
+      makeFinding({
+        id: 'P-04',
+        sourceKind: 'plan',
+        plan: '01-10',
+        task: 'Task 1',
+        dimension: 'coverage',
+        requiredProperty: 'Task 1 exists',
+        description: 'Should not match Task 10 in 01-10-PLAN.md',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { phaseDir },
+    );
+    assert.equal(taskBoundaryCollision.downgraded, true);
+    assert.equal(taskBoundaryCollision.severity, 'warning');
+
+    const fabricatedPlan = verifyFindingEvidence(
+      makeFinding({
+        id: 'P-02',
+        sourceKind: 'plan',
+        plan: '01-01',
+        task: 'Task 99',
+        dimension: 'coverage',
+        requiredProperty: 'Task 99 exists',
+        description: 'Fabricated task reference',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { phaseDir },
+    );
+    assert.equal(fabricatedPlan.downgraded, true);
+    assert.equal(fabricatedPlan.severity, 'warning');
+    assert.equal(fabricatedPlan.preDowngradeSeverity, 'critical');
+  });
+});

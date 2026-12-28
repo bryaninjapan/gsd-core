@@ -1,0 +1,164 @@
+'use strict';
+
+const { describe, test, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createTempGitProject, cleanup } = require('./helpers.cjs');
+
+// Distinct short-timeout fixture specifically for verifying runVerifyCommands timeout handling
+const SHORT_VERIFY_TIMEOUT_MS = 100;
+
+const {
+  runVerifyCommands,
+  prepareWriteRoleGuard,
+  auditWriteRoleRound,
+  restoreFromSnapshotDir,
+} = require('../gsd-core/bin/lib/dispatch-verify.cjs');
+const { execGit } = require('../gsd-core/bin/lib/shell-command-projection.cjs');
+
+describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'init\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    execGit(['rm', '-r', '--cached', '--ignore-unmatch', '.planning'], { cwd: tmpDir });
+    const addRes = execGit(['add', '-A'], { cwd: tmpDir });
+    assert.equal(addRes.exitCode, 0, addRes.stderr);
+    const commitRes = execGit(['commit', '-m', 'init'], { cwd: tmpDir });
+    assert.equal(commitRes.exitCode, 0, commitRes.stderr);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('LOOP-05: runs verify_commands and turns failures/timeouts into critical findings', () => {
+    // Empty commands fail-closed by default; allowEmpty: true explicitly bypasses
+    const emptyFail = runVerifyCommands(tmpDir, []);
+    assert.equal(emptyFail.passed, false);
+    assert.equal(emptyFail.skipped, true);
+    assert.equal(emptyFail.findings[0].id, 'VR-empty');
+
+    const emptyAllowed = runVerifyCommands(tmpDir, [], { allowEmpty: true });
+    assert.equal(emptyAllowed.passed, true);
+    assert.equal(emptyAllowed.skipped, true);
+
+    const passRes = runVerifyCommands(tmpDir, ['node -e "process.exit(0)"']);
+    assert.equal(passRes.passed, true);
+    assert.equal(passRes.skipped, false);
+    assert.equal(passRes.findings.length, 0);
+
+    const failRes = runVerifyCommands(tmpDir, ['node -e "console.error(\'boom\'); process.exit(2)"']);
+    assert.equal(failRes.passed, false);
+    assert.equal(failRes.findings.length, 1);
+    assert.equal(failRes.findings[0].severity, 'critical');
+    assert.equal(failRes.findings[0].dimension, 'verify-runner');
+    assert.match(failRes.findings[0].description, /boom/);
+
+    const timeoutRes = runVerifyCommands(tmpDir, ['node -e "setTimeout(() => {}, 2000)"'], { timeoutMs: SHORT_VERIFY_TIMEOUT_MS });
+    assert.equal(timeoutRes.passed, false);
+    assert.equal(timeoutRes.findings[0].severity, 'critical');
+    assert.match(timeoutRes.findings[0].description, /timeout/);
+  });
+
+  test('LOOP-06: refuses dirty working tree, omitted allowedPaths, and non-ignored snapshotDir inside repo', () => {
+    const missingAllow = prepareWriteRoleGuard(tmpDir);
+    assert.equal(missingAllow.ok, false);
+    assert.match(missingAllow.error, /allowedPaths is required/);
+
+    const badSnap = prepareWriteRoleGuard(tmpDir, {
+      allowedPaths: ['README.md'],
+      snapshotDir: path.join(tmpDir, 'tracked-snap'),
+    });
+    assert.equal(badSnap.ok, false);
+    assert.match(badSnap.error, /must be gitignored/);
+
+    fs.writeFileSync(path.join(tmpDir, 'dirty.txt'), 'uncommitted\n');
+    const prep = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true });
+    assert.equal(prep.ok, false);
+    assert.match(prep.error, /not clean/);
+  });
+
+  test('LOOP-06: restores tampered protected .planning/ files and reverts diff-cap violations', () => {
+    const planDir = path.join(tmpDir, '.planning');
+    fs.mkdirSync(planDir, { recursive: true });
+    const statePath = path.join(planDir, 'STATE.md');
+    const configPath = path.join(planDir, 'config.json');
+    fs.writeFileSync(statePath, 'original state\n');
+    fs.writeFileSync(configPath, '{"verify_commands":["npm test"]}\n');
+
+    const prep = prepareWriteRoleGuard(tmpDir, { maxFixerFiles: 2, allowAnyPath: true });
+    assert.equal(prep.ok, true, prep.error);
+
+    // Simulate worker tampering with gitignored STATE.md & config.json and creating nested untracked dir files (> cap 2)
+    fs.writeFileSync(statePath, 'tampered state\n');
+    fs.writeFileSync(configPath, '{"verify_commands":["evil"]}\n');
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'modified\n');
+    fs.mkdirSync(path.join(tmpDir, 'newdir'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'newdir', 'extra1.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, 'newdir', 'extra2.ts'), 'export const b = 2;\n');
+
+    const audit = auditWriteRoleRound(prep.guard);
+    assert.equal(audit.ok, false);
+    assert.equal(audit.reverted, true);
+    assert.equal(audit.violations.length, 2);
+    assert.equal(audit.touchedFiles.length, 3, JSON.stringify(audit.touchedFiles));
+    assert.equal(fs.readFileSync(statePath, 'utf8'), 'original state\n');
+    assert.equal(fs.readFileSync(configPath, 'utf8'), '{"verify_commands":["npm test"]}\n');
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'README.md'), 'utf8').replace(/\r\n/g, '\n'), 'init\n');
+    assert.equal(fs.existsSync(path.join(tmpDir, 'newdir')), false);
+  });
+
+  test('LOOP-06: enforces allowedPaths and supports multi-round expectedDirtyFiles without false dirty-tree refusal', () => {
+    // Round 1 modifies README.md within allowedPaths
+    const r1 = prepareWriteRoleGuard(tmpDir, { maxFixerFiles: 3, allowedPaths: ['README.md'] });
+    assert.equal(r1.ok, true, r1.error);
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'round 1 fix\n');
+    const a1 = auditWriteRoleRound(r1.guard);
+    assert.equal(a1.ok, true);
+
+    // Round 2 allows Round 1's README.md via expectedDirtyFiles, rejects unexpected dirty files, and preserves Round 1 on revert
+    const snapDir = path.join(tmpDir, '.planning', '.snap-backup');
+    const r2 = prepareWriteRoleGuard(tmpDir, {
+      maxFixerFiles: 1,
+      allowedPaths: ['README.md'],
+      expectedDirtyFiles: a1.touchedFiles,
+      snapshotDir: snapDir,
+    });
+    assert.equal(r2.ok, true, r2.error);
+    assert.equal(fs.existsSync(snapDir), true);
+    fs.writeFileSync(path.join(tmpDir, 'unauthorized.ts'), 'bad\n');
+    const a2 = auditWriteRoleRound(r2.guard);
+    assert.equal(a2.ok, false);
+    assert.equal(a2.reverted, true);
+    assert.match(a2.violations[0], /Unauthorized files modified/);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'unauthorized.ts')), false);
+    // Round 1's approved change must survive Round 2's revert!
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'README.md'), 'utf8').replace(/\r\n/g, '\n'), 'round 1 fix\n');
+
+    // Crash recovery: restoreFromSnapshotDir restores tampered files from disk manifest.json
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'crashed corruption\n');
+    const restored = restoreFromSnapshotDir(tmpDir, snapDir);
+    assert.equal(restored.ok, true);
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'README.md'), 'utf8').replace(/\r\n/g, '\n'), 'round 1 fix\n');
+
+    // Adversarial restoreFromSnapshotDir: reject path traversal and tampered .bak hash
+    const manifestPath = path.join(snapDir, 'manifest.json');
+    const origManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const evilManifest = {
+      ...origManifest,
+      entries: [{ relPath: '../escape.txt', existed: true, hash: '0'.repeat(64), key: '0'.repeat(16) }],
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(evilManifest));
+    assert.equal(restoreFromSnapshotDir(tmpDir, snapDir).ok, false);
+
+    // Tamper .bak content so sha256 mismatches manifest hash -> fail-closed
+    fs.writeFileSync(manifestPath, JSON.stringify(origManifest));
+    const firstKey = origManifest.entries.find((e) => e.relPath === 'README.md').key;
+    fs.writeFileSync(path.join(snapDir, `${firstKey}.bak`), 'corrupted backup');
+    assert.equal(restoreFromSnapshotDir(tmpDir, snapDir).ok, false);
+  });
+});
