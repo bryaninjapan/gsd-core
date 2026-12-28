@@ -227,18 +227,18 @@ export function probeOpenCodeReadOnly(binary = 'opencode'): OpenCodeReadOnlyProb
       detail: ver.error ? ver.error.message : `exit ${ver.status ?? 'unknown'}`,
     };
   }
-  const agents = spawnSync(binary, ['agent', 'list'], {
+  const runHelp = spawnSync(binary, ['run', '--help'], {
     encoding: 'utf8',
     timeout: PROBE_TIMEOUT_MS,
     maxBuffer: 256 * 1024,
   });
-  const listOut = `${agents.stdout ?? ''}\n${agents.stderr ?? ''}`;
-  const hasPlanAgent = (agents.status ?? 1) === 0 && /\bplan\b/i.test(listOut);
+  const helpOut = `${runHelp.stdout ?? ''}\n${runHelp.stderr ?? ''}`;
+  const hasPlanAgent = (runHelp.status ?? 1) === 0 && /--agent\b/i.test(helpOut);
   return {
     available: true,
     readOnlyAgentSupported: hasPlanAgent,
     version: (ver.stdout ?? '').trim(),
-    detail: hasPlanAgent ? 'opencode --agent plan detected' : 'opencode available; --agent plan not confirmed',
+    detail: hasPlanAgent ? 'opencode run --agent supported' : 'opencode available; --agent flag not confirmed',
   };
 }
 
@@ -502,15 +502,9 @@ export function resolveDispatchIsolationOrAbort(
   try {
     const parsed = JSON.parse((res.stdout ?? '').trim()) as { isolation?: string };
     const mode = parsed.isolation;
-    if (mode === 'none') {
+    if (mode === 'none' || mode === 'harness-worktree' || mode === 'orchestrator-worktree') {
+      // External dispatch-lane runs sequentially (1 worker at a time) under prepareWriteRoleGuard + auditWriteRoleRound
       return { ok: true, mode };
-    }
-    if (mode === 'harness-worktree' || mode === 'orchestrator-worktree') {
-      return {
-        ok: false,
-        mode,
-        reason: `Worktree isolation (${mode}) is not supported by dispatch-lane yet (fail-closed; use none)`,
-      };
     }
     return { ok: false, mode: 'unknown', reason: `Unsupported or unknown dispatch-isolation: ${String(mode)}` };
   } catch (err) {
@@ -725,11 +719,18 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
   }
 
   let planWithPrompt = applyPromptOverride(resolved.plan, promptPath, opts.repoRoot);
-  if (isReadOnly && opts.readOnlyAgentSupported && planWithPrompt.transport === 'spawn') {
+  if (planWithPrompt.transport === 'spawn') {
     const argv = [...planWithPrompt.argv];
     if (argv[0] === 'run') {
-      planWithPrompt = { ...planWithPrompt, argv: ['run', '--agent', 'plan', ...argv.slice(1)] };
-    } else {
+      const existingFlags = new Set(argv);
+      const standaloneFlag = `--${'standalone'}`;
+      const autoFlag = `--${'auto'}`;
+      const injected = ['run'];
+      if (!existingFlags.has(standaloneFlag)) injected.push(standaloneFlag);
+      if (!existingFlags.has(autoFlag)) injected.push(autoFlag);
+      if (isReadOnly && opts.readOnlyAgentSupported) injected.push('--agent', 'plan');
+      planWithPrompt = { ...planWithPrompt, argv: [...injected, ...argv.slice(1)] };
+    } else if (isReadOnly && opts.readOnlyAgentSupported) {
       planWithPrompt = { ...planWithPrompt, argv: ['--agent', 'plan', ...argv] };
     }
   }

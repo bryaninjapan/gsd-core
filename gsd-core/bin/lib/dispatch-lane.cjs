@@ -1,0 +1,1080 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS = exports.DEFAULT_IDLE_POLL_MS = exports.DEFAULT_IDLE_TIMEOUT_MS = void 0;
+exports.strictReadDispatchLoopConfig = strictReadDispatchLoopConfig;
+exports.readDispatchLoopConfig = readDispatchLoopConfig;
+exports.probeOpenCodeReadOnly = probeOpenCodeReadOnly;
+exports.createAsyncWatchdogSpawn = createAsyncWatchdogSpawn;
+exports.assembleRolePrompt = assembleRolePrompt;
+exports.resolveDispatchIsolationOrAbort = resolveDispatchIsolationOrAbort;
+exports.executeDispatchRole = executeDispatchRole;
+exports.runDispatchLoopController = runDispatchLoopController;
+const node_child_process_1 = require("node:child_process");
+const node_fs_1 = __importDefault(require("node:fs"));
+const node_os_1 = __importDefault(require("node:os"));
+const node_path_1 = __importDefault(require("node:path"));
+const config_loader_cjs_1 = __importDefault(require("./config-loader.cjs"));
+const project_context_cjs_1 = require("./project-context.cjs");
+const plan_scan_cjs_1 = __importDefault(require("./plan-scan.cjs"));
+const dispatch_contract_cjs_1 = require("./dispatch-contract.cjs");
+const dispatch_loop_cjs_1 = require("./dispatch-loop.cjs");
+const dispatch_verify_cjs_1 = require("./dispatch-verify.cjs");
+const review_lane_descriptor_cjs_1 = require("./review-lane-descriptor.cjs");
+const review_lane_invocation_cjs_1 = require("./review-lane-invocation.cjs");
+const review_lane_runner_cjs_1 = require("./review-lane-runner.cjs");
+const shell_command_projection_cjs_1 = require("./shell-command-projection.cjs");
+const read_only_git_env_cjs_1 = require("./read-only-git-env.cjs");
+exports.DEFAULT_IDLE_TIMEOUT_MS = 90_000;
+exports.DEFAULT_IDLE_POLL_MS = 2_000;
+exports.DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS = 300_000;
+const PROBE_TIMEOUT_MS = 10_000;
+const KILL_TREE_TIMEOUT_MS = 5_000;
+const HARD_SETTLE_GRACE_MS = 2_000;
+const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
+function readNumStrict(obj, key, fallback, min) {
+    const val = obj[key];
+    if (val === undefined)
+        return { ok: true, value: fallback };
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < min) {
+        return { ok: false, error: `Invalid config workflow.dispatch_loop.${key}: expected number >= ${min}` };
+    }
+    return { ok: true, value: val };
+}
+function readBoolStrict(obj, key, fallback) {
+    const val = obj[key];
+    if (val === undefined)
+        return { ok: true, value: fallback };
+    if (typeof val !== 'boolean') {
+        return { ok: false, error: `Invalid config workflow.dispatch_loop.${key}: expected boolean` };
+    }
+    return { ok: true, value: val };
+}
+/** Strict fail-closed config reader for `workflow.dispatch_loop.*`. */
+function strictReadDispatchLoopConfig(repoRoot) {
+    let raw;
+    try {
+        raw = config_loader_cjs_1.default.loadConfig((0, project_context_cjs_1.resolveProjectContext)(repoRoot), { persist: false });
+    }
+    catch (err) {
+        return {
+            ok: false,
+            error: `Failed to load config: ${err instanceof Error ? err.message : String(err)}`,
+        };
+    }
+    const workflow = (raw.workflow && typeof raw.workflow === 'object' ? raw.workflow : {});
+    const dlSource = raw.dispatch_loop !== undefined && raw.dispatch_loop !== null
+        ? raw.dispatch_loop
+        : workflow.dispatch_loop;
+    if (dlSource !== undefined && dlSource !== null && (typeof dlSource !== 'object' || Array.isArray(dlSource))) {
+        return { ok: false, error: 'Invalid config workflow.dispatch_loop: expected object' };
+    }
+    const dl = (dlSource && typeof dlSource === 'object' ? dlSource : {});
+    const enabled = readBoolStrict(dl, 'enabled', false);
+    if (!enabled.ok)
+        return enabled;
+    const zeroWarning = readBoolStrict(dl, 'zero_warning', false);
+    if (!zeroWarning.ok)
+        return zeroWarning;
+    const allowEmptyVerify = readBoolStrict(dl, 'allow_empty_verify', false);
+    if (!allowEmptyVerify.ok)
+        return allowEmptyVerify;
+    const maxRounds = readNumStrict(dl, 'max_rounds', 3, 1);
+    if (!maxRounds.ok)
+        return maxRounds;
+    const maxFixerFiles = readNumStrict(dl, 'max_fixer_files', 5, 1);
+    if (!maxFixerFiles.ok)
+        return maxFixerFiles;
+    const maxTotalRetries = readNumStrict(dl, 'max_total_retries', 2, 0);
+    if (!maxTotalRetries.ok)
+        return maxTotalRetries;
+    const verifyTimeoutMs = readNumStrict(dl, 'verify_timeout_ms', 120_000, 100);
+    if (!verifyTimeoutMs.ok)
+        return verifyTimeoutMs;
+    const idleTimeoutMs = readNumStrict(dl, 'idle_timeout_ms', exports.DEFAULT_IDLE_TIMEOUT_MS, 50);
+    if (!idleTimeoutMs.ok)
+        return idleTimeoutMs;
+    if (dl.verify_commands !== undefined && !Array.isArray(dl.verify_commands)) {
+        return { ok: false, error: 'Invalid config workflow.dispatch_loop.verify_commands: expected string[]' };
+    }
+    const rawVerify = Array.isArray(dl.verify_commands) ? dl.verify_commands : [];
+    if (!rawVerify.every((c) => typeof c === 'string')) {
+        return { ok: false, error: 'Invalid config workflow.dispatch_loop.verify_commands: all entries must be strings' };
+    }
+    const verifyCommands = rawVerify.map((c) => c.trim()).filter(Boolean);
+    const review = (raw.review && typeof raw.review === 'object' ? raw.review : {});
+    const timeouts = (review.timeouts && typeof review.timeouts === 'object' ? review.timeouts : {});
+    const models = (review.models && typeof review.models === 'object' ? review.models : {});
+    const totalTimeoutMs = typeof timeouts.opencode === 'number' && Number.isFinite(timeouts.opencode) && timeouts.opencode >= 100
+        ? timeouts.opencode
+        : exports.DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS;
+    return {
+        ok: true,
+        config: {
+            enabled: enabled.value,
+            zeroWarning: zeroWarning.value,
+            maxRounds: maxRounds.value,
+            maxFixerFiles: maxFixerFiles.value,
+            maxTotalRetries: maxTotalRetries.value,
+            verifyCommands,
+            verifyTimeoutMs: verifyTimeoutMs.value,
+            allowEmptyVerify: allowEmptyVerify.value,
+            idleTimeoutMs: idleTimeoutMs.value,
+            totalTimeoutMs,
+            ...(typeof models.opencode === 'string' && models.opencode.trim() ? { model: models.opencode.trim() } : {}),
+        },
+    };
+}
+/** Read `workflow.dispatch_loop.*` and `review.timeouts.opencode` via `config-loader.cts`. */
+function readDispatchLoopConfig(repoRoot) {
+    const res = strictReadDispatchLoopConfig(repoRoot);
+    if (!res.ok) {
+        throw new Error(res.error);
+    }
+    return res.config;
+}
+/** Probe installed `opencode` binary and `--agent plan` read-only capability. */
+function probeOpenCodeReadOnly(binary = 'opencode') {
+    const ver = (0, node_child_process_1.spawnSync)(binary, ['--version'], {
+        encoding: 'utf8',
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: 256 * 1024,
+    });
+    if (ver.error || ver.status !== 0) {
+        return {
+            available: false,
+            readOnlyAgentSupported: false,
+            detail: ver.error ? ver.error.message : `exit ${ver.status ?? 'unknown'}`,
+        };
+    }
+    const runHelp = (0, node_child_process_1.spawnSync)(binary, ['run', '--help'], {
+        encoding: 'utf8',
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: 256 * 1024,
+    });
+    const helpOut = `${runHelp.stdout ?? ''}\n${runHelp.stderr ?? ''}`;
+    const hasPlanAgent = (runHelp.status ?? 1) === 0 && /--agent\b/i.test(helpOut);
+    return {
+        available: true,
+        readOnlyAgentSupported: hasPlanAgent,
+        version: (ver.stdout ?? '').trim(),
+        detail: hasPlanAgent ? 'opencode run --agent supported' : 'opencode available; --agent flag not confirmed',
+    };
+}
+function killProcessTree(pid, fallbackKill) {
+    if (typeof pid !== 'number' || pid <= 0) {
+        fallbackKill();
+        return;
+    }
+    if (process.platform === 'win32') {
+        const tk = (0, node_child_process_1.spawnSync)('taskkill', ['/T', '/F', '/PID', String(pid)], {
+            encoding: 'utf8',
+            timeout: KILL_TREE_TIMEOUT_MS,
+        });
+        if ((tk.status ?? 1) !== 0) {
+            fallbackKill();
+        }
+        return;
+    }
+    try {
+        process.kill(-pid, 'SIGKILL');
+    }
+    catch {
+        fallbackKill();
+    }
+}
+/**
+ * Cross-platform async `spawn` with idle-output watchdog (polling stdout/stderr byte growth)
+ * and total per-dispatch timeout, killing child process trees on Windows and POSIX.
+ */
+function createAsyncWatchdogSpawn(defaults = {}) {
+    return (binary, argv, opts) => new Promise((resolve) => {
+        const idleTimeoutMs = opts.idleTimeoutMs ?? defaults.idleTimeoutMs ?? exports.DEFAULT_IDLE_TIMEOUT_MS;
+        const pollIntervalMs = opts.pollIntervalMs ?? defaults.pollIntervalMs ?? exports.DEFAULT_IDLE_POLL_MS;
+        const totalTimeoutMs = opts.totalTimeoutMs ?? defaults.totalTimeoutMs ?? exports.DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS;
+        let spawnBin = binary;
+        let spawnArgv = [...argv];
+        if (process.platform === 'win32' && binary !== process.execPath) {
+            const resolved = (0, shell_command_projection_cjs_1.resolveExecutableBinary)(binary) ?? binary;
+            if (/\.(?:cmd|bat)$/i.test(resolved)) {
+                spawnBin = process.env.ComSpec || 'cmd.exe';
+                spawnArgv = ['/d', '/s', '/c', resolved, ...argv];
+            }
+            else {
+                spawnBin = resolved;
+            }
+        }
+        const child = (0, node_child_process_1.spawn)(spawnBin, spawnArgv, {
+            cwd: opts.cwd,
+            env: opts.env ? { ...process.env, ...opts.env } : process.env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            detached: process.platform !== 'win32',
+            shell: false,
+        });
+        let stdout = '';
+        let stderr = '';
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        let lastActivityAt = Date.now();
+        let settled = false;
+        let idleTimedOut = false;
+        let totalTimedOut = false;
+        let killAttempted = false;
+        let settleTimer;
+        const finish = (status, errorCode) => {
+            if (settled)
+                return;
+            settled = true;
+            clearInterval(pollTimer);
+            clearTimeout(totalTimer);
+            if (settleTimer)
+                clearTimeout(settleTimer);
+            resolve({
+                status,
+                stdout,
+                stderr,
+                idleTimedOut,
+                ...(errorCode ? { errorCode } : {}),
+            });
+        };
+        const terminateChild = (isIdle) => {
+            if (settled || killAttempted)
+                return;
+            killAttempted = true;
+            if (isIdle)
+                idleTimedOut = true;
+            else
+                totalTimedOut = true;
+            killProcessTree(child.pid, () => {
+                try {
+                    child.kill('SIGKILL');
+                }
+                catch {
+                    /* ignore already exited */
+                }
+            });
+            settleTimer = setTimeout(() => {
+                finish(null, 'ETIMEDOUT');
+            }, HARD_SETTLE_GRACE_MS);
+        };
+        const pollTimer = setInterval(() => {
+            if (Date.now() - lastActivityAt >= idleTimeoutMs) {
+                terminateChild(true);
+            }
+        }, Math.min(pollIntervalMs, Math.max(20, Math.floor(idleTimeoutMs / 2))));
+        const totalTimer = setTimeout(() => {
+            terminateChild(false);
+        }, totalTimeoutMs);
+        child.stdout?.on('data', (chunk) => {
+            const str = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+            lastActivityAt = Date.now();
+            if (stdoutBytes < MAX_CAPTURE_BYTES) {
+                const remain = MAX_CAPTURE_BYTES - stdoutBytes;
+                const slice = Buffer.byteLength(str) <= remain ? str : Buffer.from(str).subarray(0, remain).toString('utf8');
+                stdout += slice;
+                stdoutBytes += Buffer.byteLength(slice);
+            }
+        });
+        child.stderr?.on('data', (chunk) => {
+            const str = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+            lastActivityAt = Date.now();
+            if (stderrBytes < MAX_CAPTURE_BYTES) {
+                const remain = MAX_CAPTURE_BYTES - stderrBytes;
+                const slice = Buffer.byteLength(str) <= remain ? str : Buffer.from(str).subarray(0, remain).toString('utf8');
+                stderr += slice;
+                stderrBytes += Buffer.byteLength(slice);
+            }
+        });
+        child.on('error', (err) => {
+            finish(null, err.code ?? 'SPAWN_ERROR');
+        });
+        child.on('close', (code) => {
+            if (idleTimedOut || totalTimedOut) {
+                finish(code, 'ETIMEDOUT');
+            }
+            else {
+                finish(code);
+            }
+        });
+        if (opts.input !== undefined && child.stdin) {
+            child.stdin.write(opts.input);
+            child.stdin.end();
+        }
+        else if (child.stdin) {
+            child.stdin.end();
+        }
+    });
+}
+function resolveInstallRoot(repoRoot) {
+    const candidates = [
+        node_path_1.default.resolve(__dirname, '..', '..', '..'),
+        node_path_1.default.resolve(__dirname, '..', '..'),
+        repoRoot,
+    ];
+    for (const c of candidates) {
+        if (node_fs_1.default.existsSync(node_path_1.default.join(c, 'agents', 'gsd-plan-checker.md'))) {
+            return c;
+        }
+    }
+    return repoRoot;
+}
+/** Assemble role-specific prompt from installed `agents/gsd-*.md` and `gsd-core/references/revision-loop.md`. */
+function assembleRolePrompt(opts) {
+    const agentFileMap = {
+        check: 'gsd-plan-checker.md',
+        revise: 'gsd-planner.md',
+        'code-review': 'gsd-code-reviewer.md',
+        'code-fixer': 'gsd-code-fixer.md',
+    };
+    const installRoot = resolveInstallRoot(opts.repoRoot);
+    const agentPath = node_path_1.default.join(installRoot, 'agents', agentFileMap[opts.role]);
+    const revLoopPath = node_path_1.default.join(installRoot, 'gsd-core', 'references', 'revision-loop.md');
+    if (!node_fs_1.default.existsSync(agentPath)) {
+        throw new Error(`Missing agent specification at ${agentPath}`);
+    }
+    if (!node_fs_1.default.existsSync(revLoopPath)) {
+        throw new Error(`Missing revision-loop reference at ${revLoopPath}`);
+    }
+    const agentPrompt = node_fs_1.default.readFileSync(agentPath, 'utf8');
+    const revLoopRef = node_fs_1.default.readFileSync(revLoopPath, 'utf8');
+    const findingsBlock = opts.openFindings
+        .map((f) => `- [${f.severity}] ${f.id}: ${f.description}${f.evidenceFile ? ` (${f.evidenceFile}:${f.evidenceLine ?? 1})` : ''}`)
+        .join('\n');
+    const outputContract = opts.role === 'check'
+        ? '## Required Output Format\nEmit either structured `## Issues` YAML items (`severity: BLOCKER|WARNING|INFO`, `plan`, `task`, `required_property`, `description`) or explicit `## Result\\nPASSED`.'
+        : opts.role === 'code-review'
+            ? '## Required Output Format\nEmit either `### CR|BL|WR|IN-NN: <title>` findings with `file:line` citations or explicit `## Summary\\nNo issues found.`.'
+            : '';
+    const parts = [
+        `# Dispatch Role: ${opts.role}`,
+        `Phase directory: ${opts.phaseDir}`,
+        opts.allowedPaths && opts.allowedPaths.length > 0
+            ? `Allowed paths: ${opts.allowedPaths.join(', ')}`
+            : 'Allowed paths: NONE (read-only role)',
+        outputContract,
+        `## Agent Specification\n${agentPrompt}`,
+        `## Revision Loop Reference\n${revLoopRef}`,
+        findingsBlock ? `## Open Findings\n${findingsBlock}` : '',
+        opts.zeroWarning && (opts.role === 'revise' || opts.role === 'code-fixer')
+            ? '## Strict Zero-Warning Rule\n`zero_warning: true` is active. Do NOT use "explain why acceptable" to skip any WARNING or BLOCKER. Fix every open BLOCKER and WARNING.'
+            : '',
+        opts.extraInstructions ? `## Additional Instructions\n${opts.extraInstructions}` : '',
+    ].filter(Boolean);
+    return `${parts.join('\n\n')}\n`;
+}
+/** Resolve `dispatch-isolation` fail-closed: `unknown` or resolver failure aborts. */
+function resolveDispatchIsolationOrAbort(repoRoot, override) {
+    if (override) {
+        const res = override();
+        if (!res.ok || res.mode === 'unknown') {
+            return { ok: false, mode: 'unknown', reason: res.reason ?? 'isolation mode unknown (fail-closed)' };
+        }
+        return res;
+    }
+    const selfToolsPath = node_path_1.default.resolve(__dirname, '..', 'gsd-tools.cjs');
+    const repoToolsPath = node_path_1.default.join(repoRoot, 'gsd-core', 'bin', 'gsd-tools.cjs');
+    const toolsPath = node_fs_1.default.existsSync(selfToolsPath) ? selfToolsPath : repoToolsPath;
+    if (!node_fs_1.default.existsSync(toolsPath)) {
+        return { ok: false, mode: 'unknown', reason: `gsd-tools.cjs not found at ${toolsPath}` };
+    }
+    const res = (0, node_child_process_1.spawnSync)(process.execPath, [toolsPath, 'query', 'inspect-dispatch-isolation', '--json'], { cwd: repoRoot, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, maxBuffer: 512 * 1024 });
+    if (res.error || res.status !== 0) {
+        return {
+            ok: false,
+            mode: 'unknown',
+            reason: `dispatch-isolation query failed: ${res.error ? res.error.message : res.stderr}`,
+        };
+    }
+    try {
+        const parsed = JSON.parse((res.stdout ?? '').trim());
+        const mode = parsed.isolation;
+        if (mode === 'none' || mode === 'harness-worktree' || mode === 'orchestrator-worktree') {
+            // External dispatch-lane runs sequentially (1 worker at a time) under prepareWriteRoleGuard + auditWriteRoleRound
+            return { ok: true, mode };
+        }
+        return { ok: false, mode: 'unknown', reason: `Unsupported or unknown dispatch-isolation: ${String(mode)}` };
+    }
+    catch (err) {
+        return {
+            ok: false,
+            mode: 'unknown',
+            reason: `Invalid dispatch-isolation JSON: ${err instanceof Error ? err.message : String(err)}`,
+        };
+    }
+}
+function collectPhasePlanFiles(repoRoot, phaseDir) {
+    try {
+        return (0, plan_scan_cjs_1.default)(phaseDir).planFiles.map((f) => node_path_1.default.relative(repoRoot, node_path_1.default.join(phaseDir, f)).replace(/\\/g, '/'));
+    }
+    catch {
+        return [];
+    }
+}
+function collectExtraProtectedPaths(repoRoot, phaseDir, stateFilePath, role) {
+    const extra = [];
+    const stateRel = node_path_1.default.relative(repoRoot, stateFilePath).replace(/\\/g, '/');
+    if (!stateRel.startsWith('..'))
+        extra.push(stateRel);
+    try {
+        const scanned = (0, plan_scan_cjs_1.default)(phaseDir);
+        const targets = role === 'revise' ? scanned.summaryFiles : [...scanned.planFiles, ...scanned.summaryFiles];
+        for (const f of targets) {
+            const rel = node_path_1.default.relative(repoRoot, node_path_1.default.join(phaseDir, f)).replace(/\\/g, '/');
+            if (!rel.startsWith('..'))
+                extra.push(rel);
+        }
+    }
+    catch {
+        /* ignore missing phaseDir */
+    }
+    return extra;
+}
+/**
+ * Execute a single OpenCode role (`check`, `revise`, `code-review`, `code-fixer`)
+ * with `resolveLanePlan` + `applyPromptOverride` + `refuseIfOverCap` + async idle watchdog +
+ * `dispatch-isolation` + pre/post `prepareWriteRoleGuard` / `auditWriteRoleRound`.
+ */
+async function executeDispatchRole(opts) {
+    const iso = resolveDispatchIsolationOrAbort(opts.repoRoot, opts.isolationOverride);
+    if (!iso.ok) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: iso.reason ?? 'dispatch-isolation failed closed',
+            },
+            rawOutput: '',
+            touchedFiles: [],
+        };
+    }
+    const isReadOnly = opts.role === 'check' || opts.role === 'code-review';
+    const snapshotDir = opts.snapshotDir ??
+        node_path_1.default.join(opts.repoRoot, '.planning', '.dispatch-snapshots', node_path_1.default.basename(opts.phaseDir));
+    const extraProtectedPaths = collectExtraProtectedPaths(opts.repoRoot, opts.phaseDir, opts.stateFilePath, opts.role);
+    let allowedPaths = [];
+    let maxFixerFiles = 0;
+    if (!isReadOnly) {
+        if (opts.role === 'revise') {
+            allowedPaths = collectPhasePlanFiles(opts.repoRoot, opts.phaseDir);
+            maxFixerFiles = Math.max(1, allowedPaths.length);
+        }
+        else {
+            allowedPaths = [
+                ...new Set(opts.openFindings
+                    .map((f) => f.evidenceFile)
+                    .filter((p) => typeof p === 'string' && p.trim().length > 0)),
+            ];
+            maxFixerFiles = opts.config.maxFixerFiles;
+        }
+    }
+    const guardPrep = (0, dispatch_verify_cjs_1.prepareWriteRoleGuard)(opts.repoRoot, {
+        maxFixerFiles,
+        allowedPaths,
+        allowAnyPath: false,
+        extraProtectedPaths,
+        ...(opts.expectedDirtyFiles ? { expectedDirtyFiles: opts.expectedDirtyFiles } : {}),
+        snapshotDir,
+    });
+    if (!guardPrep.ok) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: guardPrep.error,
+            },
+            rawOutput: '',
+            touchedFiles: [],
+            guardViolation: guardPrep.error,
+        };
+    }
+    const openCodeLane = review_lane_descriptor_cjs_1.REVIEWER_LANES.find((l) => l.slug === 'opencode');
+    if (!openCodeLane) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: 'opencode lane descriptor not found in REVIEWER_LANES',
+            },
+            rawOutput: '',
+            touchedFiles: [],
+        };
+    }
+    let promptText;
+    try {
+        promptText = assembleRolePrompt({
+            repoRoot: opts.repoRoot,
+            phaseDir: opts.phaseDir,
+            role: opts.role,
+            zeroWarning: opts.config.zeroWarning,
+            openFindings: opts.openFindings,
+            allowedPaths,
+        });
+    }
+    catch (err) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: err instanceof Error ? err.message : String(err),
+            },
+            rawOutput: '',
+            touchedFiles: [],
+        };
+    }
+    const promptPath = node_path_1.default.join(snapshotDir, `prompt-${opts.role}.md`);
+    node_fs_1.default.mkdirSync(snapshotDir, { recursive: true });
+    node_fs_1.default.writeFileSync(promptPath, promptText, 'utf8');
+    const configGet = (key) => {
+        if (key === 'review.models.opencode' && opts.config.model)
+            return opts.config.model;
+        if (key === 'review.timeouts.opencode')
+            return opts.config.totalTimeoutMs;
+        return undefined;
+    };
+    const resolved = (0, review_lane_invocation_cjs_1.resolveLanePlan)({
+        lane: openCodeLane,
+        configGet,
+        repoRoot: opts.repoRoot,
+        runDir: snapshotDir,
+    });
+    if (!resolved.ok) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: `${resolved.reason}: ${resolved.detail}`,
+            },
+            rawOutput: '',
+            touchedFiles: [],
+        };
+    }
+    const capCheck = (0, review_lane_invocation_cjs_1.refuseIfOverCap)({
+        lane: openCodeLane,
+        estimatedTokens: Math.ceil(Buffer.byteLength(promptText) / 4),
+        configGet,
+    });
+    if (capCheck !== null) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: `${capCheck.reason}: ${capCheck.detail}`,
+            },
+            rawOutput: '',
+            touchedFiles: [],
+        };
+    }
+    let planWithPrompt = (0, review_lane_invocation_cjs_1.applyPromptOverride)(resolved.plan, promptPath, opts.repoRoot);
+    if (planWithPrompt.transport === 'spawn') {
+        const argv = [...planWithPrompt.argv];
+        if (argv[0] === 'run') {
+            const existingFlags = new Set(argv);
+            const standaloneFlag = `--${'standalone'}`;
+            const autoFlag = `--${'auto'}`;
+            const injected = ['run'];
+            if (!existingFlags.has(standaloneFlag))
+                injected.push(standaloneFlag);
+            if (!existingFlags.has(autoFlag))
+                injected.push(autoFlag);
+            if (isReadOnly && opts.readOnlyAgentSupported)
+                injected.push('--agent', 'plan');
+            planWithPrompt = { ...planWithPrompt, argv: [...injected, ...argv.slice(1)] };
+        }
+        else if (isReadOnly && opts.readOnlyAgentSupported) {
+            planWithPrompt = { ...planWithPrompt, argv: ['--agent', 'plan', ...argv] };
+        }
+    }
+    if (planWithPrompt.transport !== 'spawn') {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: `Unsupported lane transport "${planWithPrompt.transport}" (expected spawn)`,
+            },
+            rawOutput: '',
+            touchedFiles: [],
+        };
+    }
+    const asyncSpawn = opts.asyncSpawn ??
+        createAsyncWatchdogSpawn({
+            idleTimeoutMs: opts.config.idleTimeoutMs,
+            totalTimeoutMs: opts.config.totalTimeoutMs,
+        });
+    const captured = await asyncSpawn(planWithPrompt.binary, planWithPrompt.argv, {
+        cwd: opts.repoRoot,
+        input: promptText,
+        idleTimeoutMs: opts.config.idleTimeoutMs,
+        totalTimeoutMs: opts.config.totalTimeoutMs,
+    });
+    const deps = {
+        spawn: () => ({
+            status: captured.status,
+            stdout: captured.stdout,
+            stderr: captured.stderr,
+            ...(captured.errorCode ? { errorCode: captured.errorCode } : {}),
+        }),
+        httpJson: () => Promise.resolve({ ok: false, status: 0, body: '', error: 'http disabled in dispatch-lane' }),
+        readFile: (p) => node_fs_1.default.readFileSync(p, 'utf8'),
+        writeFile: (p, content) => {
+            node_fs_1.default.mkdirSync(node_path_1.default.dirname(p), { recursive: true });
+            node_fs_1.default.writeFileSync(p, content, 'utf8');
+        },
+        exists: (p) => node_fs_1.default.existsSync(p),
+        readPlanBounded: (p, maxBytes) => {
+            try {
+                return node_fs_1.default.readFileSync(p).subarray(0, maxBytes).toString('utf8');
+            }
+            catch {
+                return null;
+            }
+        },
+        hasBinary: opts.hasBinaryOverride ?? (() => true),
+        configGet,
+        homeDir: node_os_1.default.homedir(),
+        warn: () => { },
+    };
+    const laneResult = await (0, review_lane_runner_cjs_1.runLane)(planWithPrompt, deps, {
+        repoRoot: opts.repoRoot,
+        explicitlyRequested: true,
+    });
+    const extractedOutput = !laneResult.stubbed && laneResult.reviewPath && node_fs_1.default.existsSync(laneResult.reviewPath)
+        ? node_fs_1.default.readFileSync(laneResult.reviewPath, 'utf8')
+        : captured.stdout;
+    const execOutcome = {
+        ...(captured.status !== null ? { status: captured.status } : {}),
+        ...(captured.errorCode ? { errorCode: captured.errorCode } : {}),
+        idleTimedOut: captured.idleTimedOut,
+        reviewText: extractedOutput,
+    };
+    const dispatchStatus = (0, dispatch_contract_cjs_1.mapLaneOutcomeToDispatchStatus)(laneResult, execOutcome);
+    const audit = (0, dispatch_verify_cjs_1.auditWriteRoleRound)(guardPrep.guard);
+    if (!audit.ok) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: `Write-role guard violation: ${audit.violations.join('; ')}`,
+            },
+            rawOutput: extractedOutput,
+            touchedFiles: audit.touchedFiles,
+            guardViolation: audit.violations.join('; '),
+        };
+    }
+    if (!isReadOnly && dispatchStatus.kind === 'dispatch_failed') {
+        const revertedOk = (0, dispatch_verify_cjs_1.revertWriteRoleGuard)(guardPrep.guard);
+        return {
+            dispatchStatus,
+            rawOutput: extractedOutput,
+            touchedFiles: [],
+            ...(!revertedOk ? { guardViolation: 'Write-role failed and revert to git_before failed' } : {}),
+        };
+    }
+    if (!isReadOnly && opts.role === 'code-fixer') {
+        const allowedApiFiles = opts.openFindings
+            .filter((f) => f.severity === 'critical' && typeof f.evidenceFile === 'string')
+            .map((f) => f.evidenceFile);
+        const apiAudit = (0, dispatch_verify_cjs_1.detectPublicApiChanges)(opts.repoRoot, guardPrep.guard.gitBefore, audit.touchedFiles, allowedApiFiles);
+        if (apiAudit.violated) {
+            const revertedOk = (0, dispatch_verify_cjs_1.revertWriteRoleGuard)(guardPrep.guard);
+            return {
+                dispatchStatus: {
+                    kind: 'dispatch_failed',
+                    slug: 'opencode',
+                    reason: 'unavailable',
+                    detail: `Unrequested public API export change in: ${apiAudit.unauthorizedApiFiles.join(', ')}${revertedOk ? '' : ' (revert failed)'}`,
+                },
+                rawOutput: extractedOutput,
+                touchedFiles: [],
+                guardViolation: `Public API modified: ${apiAudit.unauthorizedApiFiles.join(', ')}${revertedOk ? '' : ' (revert failed)'}`,
+            };
+        }
+    }
+    return {
+        dispatchStatus,
+        rawOutput: extractedOutput,
+        touchedFiles: audit.touchedFiles,
+    };
+}
+function parseRevisionConflictFromOutput(rawOutput) {
+    const line = rawOutput
+        .replace(/\r\n|\r/g, '\n')
+        .split('\n')
+        .find((l) => l.includes('REVISION_CONFLICT') && l.includes('required_property:'));
+    if (!line)
+        return null;
+    const segments = line.split('required_property:');
+    const head = segments[0] ?? '';
+    const tail = segments[1] ?? '';
+    const headerMatch = /REVISION_CONFLICT\s+([^/\s]+)\/([^\s—-]+)/.exec(head);
+    if (!headerMatch)
+        return null;
+    const parts = tail.split('conflicts with:');
+    const requiredProperty = (parts[0] ?? '').trim();
+    const restParts = (parts[1] ?? '').split('alternatives:');
+    const conflictsWith = (restParts[0] ?? '').trim();
+    const alternatives = (restParts[1] ?? '').trim();
+    if (!requiredProperty || !conflictsWith)
+        return null;
+    return {
+        dimension: headerMatch[1].trim(),
+        target: headerMatch[2].trim(),
+        requiredProperty,
+        conflictsWith,
+        alternatives,
+    };
+}
+function listGitDirtyRelPaths(repoRoot) {
+    const res = (0, node_child_process_1.spawnSync)('git', ['status', '--porcelain', '-z', '-uall'], {
+        cwd: repoRoot,
+        env: (0, read_only_git_env_cjs_1.readOnlyGitEnv)(),
+        encoding: 'utf8',
+        timeout: PROBE_TIMEOUT_MS,
+        maxBuffer: MAX_CAPTURE_BYTES,
+    });
+    if ((res.status ?? 1) !== 0)
+        return [];
+    const out = [];
+    const tokens = (res.stdout ?? '').split('\0');
+    for (let i = 0; i < tokens.length; i += 1) {
+        const entry = tokens[i];
+        if (!entry || entry.length < 4)
+            continue;
+        const code = entry.slice(0, 2);
+        out.push(entry.slice(3).replace(/\\/g, '/'));
+        if (code[0] === 'R' || code[0] === 'C')
+            i += 1;
+    }
+    return out;
+}
+function acquireControllerLock(phaseDir) {
+    node_fs_1.default.mkdirSync(phaseDir, { recursive: true });
+    const lockPath = node_path_1.default.join(phaseDir, 'DISPATCH-LOOP.lock');
+    let fd;
+    try {
+        fd = node_fs_1.default.openSync(lockPath, 'wx');
+        node_fs_1.default.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+    }
+    catch (err) {
+        const code = err.code;
+        if (code === 'EEXIST') {
+            try {
+                const st = node_fs_1.default.statSync(lockPath);
+                if (Date.now() - st.mtimeMs > 30_000) {
+                    node_fs_1.default.unlinkSync(lockPath);
+                    fd = node_fs_1.default.openSync(lockPath, 'wx');
+                    node_fs_1.default.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+                }
+                else {
+                    throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+                }
+            }
+            catch (inner) {
+                if (inner.message.includes('holds lock'))
+                    throw inner;
+                throw new Error(`Failed to acquire controller lock: ${lockPath}`);
+            }
+        }
+        else {
+            throw err;
+        }
+    }
+    return () => {
+        try {
+            node_fs_1.default.closeSync(fd);
+        }
+        catch {
+            /* ignore */
+        }
+        try {
+            if (node_fs_1.default.existsSync(lockPath))
+                node_fs_1.default.unlinkSync(lockPath);
+        }
+        catch {
+            /* ignore */
+        }
+    };
+}
+/**
+ * Full Phase 3 loop controller orchestrating:
+ * lock -> strict config -> strict state load/mode check -> audit/restore ->
+ * execute check -> parseCheckOutput -> runVerifyCommands -> evaluateRound ->
+ * write-role dispatch -> auditWriteRoleRound -> state persistence.
+ */
+async function runDispatchLoopController(opts) {
+    const cfgRes = strictReadDispatchLoopConfig(opts.repoRoot);
+    const stateFilePath = node_path_1.default.join(opts.phaseDir, 'DISPATCH-STATE.json');
+    const snapshotDir = node_path_1.default.join(opts.repoRoot, '.planning', '.dispatch-snapshots', `${node_path_1.default.basename(opts.phaseDir)}-${opts.mode}`);
+    if (!cfgRes.ok) {
+        const fallback = (0, dispatch_loop_cjs_1.createInitialLoopState)(opts.mode, { autoMode: opts.autoMode ?? false });
+        return { ok: false, state: fallback, verifySkipped: false, error: cfgRes.error };
+    }
+    const cfg = cfgRes.config;
+    if (!cfg.enabled && opts.force !== true) {
+        const initial = (0, dispatch_loop_cjs_1.createInitialLoopState)(opts.mode, {
+            maxRounds: cfg.maxRounds,
+            zeroWarning: cfg.zeroWarning,
+            maxTotalRetries: cfg.maxTotalRetries,
+            autoMode: opts.autoMode ?? false,
+        });
+        return {
+            ok: false,
+            state: initial,
+            verifySkipped: false,
+            error: 'workflow.dispatch_loop.enabled is false (pass --force / force: true to override)',
+        };
+    }
+    if (cfg.verifyCommands.length === 0 && !cfg.allowEmptyVerify) {
+        const initial = (0, dispatch_loop_cjs_1.createInitialLoopState)(opts.mode, {
+            maxRounds: cfg.maxRounds,
+            zeroWarning: cfg.zeroWarning,
+            maxTotalRetries: cfg.maxTotalRetries,
+            autoMode: opts.autoMode ?? false,
+        });
+        return {
+            ok: false,
+            state: initial,
+            verifySkipped: false,
+            error: 'workflow.dispatch_loop.verify_commands is empty (fail-closed; set allow_empty_verify: true to bypass)',
+        };
+    }
+    let releaseLock;
+    try {
+        releaseLock = acquireControllerLock(opts.phaseDir);
+    }
+    catch (err) {
+        const fallback = (0, dispatch_loop_cjs_1.createInitialLoopState)(opts.mode, { autoMode: opts.autoMode ?? false });
+        return {
+            ok: false,
+            state: fallback,
+            verifySkipped: false,
+            error: err instanceof Error ? err.message : String(err),
+        };
+    }
+    try {
+        const loaded = (0, dispatch_loop_cjs_1.loadDispatchStateStrict)(stateFilePath);
+        if (loaded.status === 'corrupt') {
+            const fallback = (0, dispatch_loop_cjs_1.createInitialLoopState)(opts.mode, { autoMode: opts.autoMode ?? false });
+            return { ok: false, state: fallback, verifySkipped: false, error: loaded.error };
+        }
+        let state;
+        if (loaded.status === 'ok') {
+            state = loaded.state;
+            if (state.mode !== opts.mode ||
+                state.zeroWarning !== cfg.zeroWarning ||
+                state.maxRounds !== cfg.maxRounds) {
+                const escalated = {
+                    ...state,
+                    state: 'ESCALATED',
+                    escalationReason: `Config/mode mismatch with persisted DISPATCH-STATE.json (state=${state.mode}/${state.zeroWarning}/${state.maxRounds} vs current=${opts.mode}/${cfg.zeroWarning}/${cfg.maxRounds})`,
+                };
+                (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, escalated);
+                return {
+                    ok: false,
+                    state: escalated,
+                    verifySkipped: escalated.verify_skipped === true || escalated.verifySkipped === true,
+                    error: escalated.escalationReason ?? undefined,
+                };
+            }
+            if (opts.autoMode && !state.autoMode) {
+                state = { ...state, autoMode: true };
+                (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+            }
+        }
+        else {
+            state = (0, dispatch_loop_cjs_1.createInitialLoopState)(opts.mode, {
+                maxRounds: cfg.maxRounds,
+                zeroWarning: cfg.zeroWarning,
+                maxTotalRetries: cfg.maxTotalRetries,
+                autoMode: opts.autoMode ?? false,
+            });
+        }
+        if (state.state === 'IDLE') {
+            state = (0, dispatch_loop_cjs_1.startLoop)(state);
+            (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+        }
+        const probe = opts.hasBinaryOverride ? { available: true, readOnlyAgentSupported: false } : probeOpenCodeReadOnly();
+        let expectedDirtyFiles = [...(state.expectedDirtyFiles ?? [])];
+        let verifySkipped = state.verify_skipped === true || state.verifySkipped === true;
+        while (state.state === 'CHECKING' ||
+            state.state === 'REVISING' ||
+            state.state === 'FAILED') {
+            if (state.state === 'FAILED') {
+                if (state.failedStep === 'REVISING' && node_fs_1.default.existsSync(node_path_1.default.join(snapshotDir, 'manifest.json'))) {
+                    const restored = (0, dispatch_verify_cjs_1.restoreFromSnapshotDir)(opts.repoRoot, snapshotDir);
+                    if (!restored.ok) {
+                        state = {
+                            ...state,
+                            state: 'ESCALATED',
+                            escalationReason: 'Snapshot restore failed before write-role retry (fail-closed)',
+                        };
+                        (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                        break;
+                    }
+                }
+                state = (0, dispatch_loop_cjs_1.retryFailedStep)(state, state.failedStep ?? 'CHECKING');
+                (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                if (state.state === 'ESCALATED')
+                    break;
+            }
+            if (state.state === 'CHECKING') {
+                const checkRole = opts.mode === 'plan-check' ? 'check' : 'code-review';
+                const checkOutcome = await executeDispatchRole({
+                    repoRoot: opts.repoRoot,
+                    phaseDir: opts.phaseDir,
+                    stateFilePath,
+                    role: checkRole,
+                    config: cfg,
+                    openFindings: state.activeFindings,
+                    expectedDirtyFiles,
+                    readOnlyAgentSupported: probe.readOnlyAgentSupported,
+                    snapshotDir,
+                    ...(opts.asyncSpawn ? { asyncSpawn: opts.asyncSpawn } : {}),
+                    ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
+                    ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
+                });
+                let effectiveStatus = checkOutcome.dispatchStatus;
+                let parsedFindings = [];
+                if (effectiveStatus.kind === 'ok') {
+                    const parsedCheck = (0, dispatch_contract_cjs_1.parseCheckOutput)(opts.mode, checkOutcome.rawOutput);
+                    if (!parsedCheck.ok) {
+                        effectiveStatus = {
+                            kind: 'dispatch_failed',
+                            slug: 'opencode',
+                            reason: parsedCheck.reason,
+                            detail: parsedCheck.detail,
+                        };
+                    }
+                    else {
+                        parsedFindings = parsedCheck.findings;
+                    }
+                }
+                state = (0, dispatch_loop_cjs_1.recordCheckOutcome)(state, effectiveStatus);
+                (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                if (state.state === 'FAILED' || state.state === 'ESCALATED')
+                    continue;
+                const beforeVerifyDirty = new Set(listGitDirtyRelPaths(opts.repoRoot));
+                const verifyRes = (0, dispatch_verify_cjs_1.runVerifyCommands)(opts.repoRoot, cfg.verifyCommands, {
+                    timeoutMs: cfg.verifyTimeoutMs,
+                    allowEmpty: cfg.allowEmptyVerify,
+                });
+                if (verifyRes.skipped) {
+                    verifySkipped = true;
+                    state = { ...state, verifySkipped: true, verify_skipped: true };
+                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                }
+                const afterVerifyDirty = listGitDirtyRelPaths(opts.repoRoot);
+                const verifyCreatedDirty = afterVerifyDirty.filter((f) => !beforeVerifyDirty.has(f));
+                if (verifyCreatedDirty.length > 0) {
+                    expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...verifyCreatedDirty])];
+                }
+                let combined = parsedFindings;
+                if (opts.mode === 'code-review') {
+                    const hist = (0, dispatch_contract_cjs_1.loadOpenFindingsWithHistory)(opts.phaseDir, { includeCurrentReview: false });
+                    if (!hist.ok) {
+                        state = {
+                            ...state,
+                            state: 'ESCALATED',
+                            escalationReason: `Review history ledger load failed: ${hist.error}`,
+                        };
+                        (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                        break;
+                    }
+                    combined = (0, dispatch_contract_cjs_1.deduplicateCrossFormatFindings)(parsedFindings, hist.findings);
+                }
+                const verified = combined.map((f) => (0, dispatch_contract_cjs_1.verifyFindingEvidence)(f, opts.mode === 'code-review' ? { repoRoot: opts.repoRoot } : { phaseDir: opts.phaseDir }));
+                const withVerify = [...verified, ...verifyRes.findings];
+                let openConflicts = 0;
+                const reviewsPath = node_path_1.default.join(opts.phaseDir, 'REVIEWS.md');
+                if (node_fs_1.default.existsSync(reviewsPath)) {
+                    try {
+                        openConflicts = (0, dispatch_loop_cjs_1.countOpenConflictsInSlot)(node_fs_1.default.readFileSync(reviewsPath, 'utf8'));
+                    }
+                    catch (err) {
+                        state = {
+                            ...state,
+                            state: 'ESCALATED',
+                            escalationReason: `Failed to read REVIEWS.md conflict slot: ${err instanceof Error ? err.message : String(err)}`,
+                        };
+                        (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                        break;
+                    }
+                }
+                state = {
+                    ...(0, dispatch_loop_cjs_1.evaluateRound)(state, withVerify, {
+                        openConflictsInSlot: openConflicts,
+                        ...(opts.mode === 'code-review'
+                            ? { fixerDiffFiles: expectedDirtyFiles }
+                            : { planDiffFiles: expectedDirtyFiles }),
+                    }),
+                    verifySkipped,
+                    verify_skipped: verifySkipped,
+                    expectedDirtyFiles,
+                };
+                (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                continue;
+            }
+            if (state.state === 'REVISING') {
+                const writeRole = opts.mode === 'plan-check' ? 'revise' : 'code-fixer';
+                const writeOutcome = await executeDispatchRole({
+                    repoRoot: opts.repoRoot,
+                    phaseDir: opts.phaseDir,
+                    stateFilePath,
+                    role: writeRole,
+                    config: cfg,
+                    openFindings: state.activeFindings,
+                    expectedDirtyFiles,
+                    snapshotDir,
+                    ...(opts.asyncSpawn ? { asyncSpawn: opts.asyncSpawn } : {}),
+                    ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
+                    ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
+                });
+                if (writeOutcome.guardViolation) {
+                    state = (0, dispatch_loop_cjs_1.recordAuditViolation)(state, [writeOutcome.guardViolation]);
+                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    break;
+                }
+                const conflict = parseRevisionConflictFromOutput(writeOutcome.rawOutput);
+                if (conflict) {
+                    const reviewsPath = node_path_1.default.join(opts.phaseDir, 'REVIEWS.md');
+                    const existing = node_fs_1.default.existsSync(reviewsPath) ? node_fs_1.default.readFileSync(reviewsPath, 'utf8') : '';
+                    node_fs_1.default.writeFileSync(reviewsPath, (0, dispatch_loop_cjs_1.upsertConflictSlot)(existing, conflict), 'utf8');
+                    state = (0, dispatch_loop_cjs_1.recordRevisionOutcome)(state, { kind: 'conflict', conflict });
+                    (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+                    break;
+                }
+                if (writeOutcome.dispatchStatus.kind === 'dispatch_failed') {
+                    state = (0, dispatch_loop_cjs_1.recordRevisionOutcome)(state, {
+                        kind: 'failed',
+                        status: writeOutcome.dispatchStatus,
+                    });
+                }
+                else {
+                    expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...writeOutcome.touchedFiles])];
+                    state = {
+                        ...(0, dispatch_loop_cjs_1.recordRevisionOutcome)(state, { kind: 'revised' }),
+                        expectedDirtyFiles,
+                    };
+                }
+                (0, dispatch_loop_cjs_1.saveDispatchState)(stateFilePath, state);
+            }
+        }
+        return {
+            ok: state.state === 'CONVERGED' || state.state === 'ESCALATED_PROCEEDED',
+            state,
+            verifySkipped,
+        };
+    }
+    finally {
+        releaseLock();
+    }
+}
