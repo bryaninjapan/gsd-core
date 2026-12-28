@@ -179,30 +179,33 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
 
   test('Phase 3 residual: baseline dirty file disappearance and public API signature detection', () => {
     const { detectPublicApiChanges } = require('../gsd-core/bin/lib/dispatch-verify.cjs');
-    // Baseline dirty file deleted in Round 2 must be detected and restored on violation
+    // Baseline dirty file deleted in Round 2 must be detected directly (even within cap & allowedPaths) and restored
     fs.writeFileSync(path.join(tmpDir, 'README.md'), 'baseline dirty\n');
+    fs.writeFileSync(path.join(tmpDir, 'unrelated.txt'), 'keep me\n');
     const g = prepareWriteRoleGuard(tmpDir, {
-      maxFixerFiles: 1,
+      maxFixerFiles: 5,
       allowedPaths: ['README.md', 'api.ts'],
-      expectedDirtyFiles: ['README.md'],
+      expectedDirtyFiles: ['README.md', 'unrelated.txt'],
     });
     assert.equal(g.ok, true, g.error);
     fs.unlinkSync(path.join(tmpDir, 'README.md'));
-    fs.writeFileSync(path.join(tmpDir, 'extra.ts'), 'exceed cap\n');
     const a = auditWriteRoleRound(g.guard);
     assert.equal(a.ok, false);
     assert.equal(a.reverted, true);
+    assert.match(a.violations.join(';'), /Baseline dirty file deleted/);
     assert.equal(fs.existsSync(path.join(tmpDir, 'README.md')), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'unrelated.txt')), true);
 
-    // Public API export change detection
+    // Public API export change detection (tracked .ts + untracked .js export default)
     fs.writeFileSync(path.join(tmpDir, 'api.ts'), 'export function foo(a: string): void {}\n');
     assert.equal(execGit(['add', 'api.ts'], { cwd: tmpDir }).exitCode, 0);
     assert.equal(execGit(['commit', '-m', 'add api'], { cwd: tmpDir }).exitCode, 0);
     const head = execGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).stdout.trim();
     fs.writeFileSync(path.join(tmpDir, 'api.ts'), 'export function foo(a: string, b: number): void {}\n');
-    const apiCheck = detectPublicApiChanges(tmpDir, head, ['api.ts'], []);
+    fs.writeFileSync(path.join(tmpDir, 'new-api.js'), 'export default function bar() {}\n');
+    const apiCheck = detectPublicApiChanges(tmpDir, head, ['api.ts', 'new-api.js'], []);
     assert.equal(apiCheck.violated, true);
-    assert.deepEqual(apiCheck.unauthorizedApiFiles, ['api.ts']);
+    assert.deepEqual(apiCheck.unauthorizedApiFiles, ['api.ts', 'new-api.js']);
     const allowedApiCheck = detectPublicApiChanges(tmpDir, head, ['api.ts'], ['api.ts']);
     assert.equal(allowedApiCheck.violated, false);
   });

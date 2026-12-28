@@ -389,4 +389,32 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     assert.equal(parsedPlan[0].severity, 'critical');
     assert.equal(parsedPlan[0].plan, '03-01');
   });
+
+  test('Phase 3 B3/W7: unparseable check output fails closed, missing description becomes drift, alias merges severity-max', () => {
+    const {
+      parseCheckOutput,
+      parsePlanIssuesToFindings,
+      deduplicateCrossFormatFindings,
+    } = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+
+    const badPlan = parseCheckOutput('plan-check', 'Looks mostly okay to me.');
+    assert.equal(badPlan.ok, false);
+    assert.equal(badPlan.reason, 'unparseable_output');
+
+    const badCode = parseCheckOutput('code-review', 'Here are some thoughts.');
+    assert.equal(badCode.ok, false);
+    assert.equal(badCode.reason, 'unparseable_output');
+
+    const missingDesc = parsePlanIssuesToFindings('## Issues\n- severity: BLOCKER\n  plan: 03-01\n');
+    assert.equal(missingDesc.length, 1);
+    assert.equal(missingDesc[0].severity, 'critical');
+    assert.equal(missingDesc[0].driftDetected, true);
+
+    const ledgerInfo = makeFinding({ id: 'IN-10', severity: 'info', preDowngradeSeverity: 'info', evidenceFile: 'src/x.ts', dimension: 'sec' });
+    const rawCrit = makeFinding({ id: 'RAW-999', severity: 'critical', preDowngradeSeverity: 'critical', evidenceFile: 'src/x.ts', dimension: 'sec' });
+    const aliasMerged = deduplicateCrossFormatFindings([rawCrit], [ledgerInfo]);
+    assert.equal(aliasMerged.length, 1);
+    assert.equal(aliasMerged[0].severity, 'critical');
+    assert.equal(aliasMerged[0].preDowngradeSeverity, 'critical');
+  });
 });

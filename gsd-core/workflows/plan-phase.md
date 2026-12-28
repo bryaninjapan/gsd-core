@@ -1081,11 +1081,15 @@ When the planner returns `## ⚠ Source Audit: Unplanned Items Found`, items fro
 
 ## 10. Spawn gsd-plan-checker Agent
 
-**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Before spawning `gsd-plan-checker` manually, check `workflow.dispatch_loop.enabled`:
+**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Before spawning `gsd-plan-checker` manually, check `workflow.dispatch_loop.enabled` (do not swallow config errors silently):
 ```bash
-: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "false")
+: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "WARNING: failed to read workflow.dispatch_loop.enabled" >&2; DISPATCH_LOOP="false"; }
 ```
-When `DISPATCH_LOOP` is `"true"`, run the deterministic loop (`dispatch-loop run` with `--kind plan`, appending `--auto` when active, and forwarding `${GSD_WS:+--ws=${GSD_WS##* }}`) instead of the manual checker loop below. If the state returns `CONVERGED` or `ESCALATED_PROCEEDED`, proceed to completion; if `ESCALATED` or `CONFLICT`, present the recorded reason/conflict to the user and resolve via `dispatch-loop resolve`. When `DISPATCH_LOOP` is not `"true"`, continue with the standard flow below.
+When `DISPATCH_LOOP` is `"true"`, execute:
+```bash
+: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${phase_number}" --kind plan ${AUTO_FLAG:-} ${GSD_WS:+--ws=${GSD_WS##* }}
+```
+Then **stop the manual checker/reviser loop below** (do not double-run). If `DISPATCH-STATE.json` reports `CONVERGED` or `ESCALATED_PROCEEDED`, proceed to completion; if `ESCALATED` or `CONFLICT`, present the recorded reason/conflict to the user and resolve via `dispatch-loop resolve`. When `DISPATCH_LOOP` is `"false"`, continue with the standard flow below.
 
 Run `gsd-core/workflows/plan-phase/steps/threat-id-check.md` § After planning before each checker spawn.
 

@@ -126,11 +126,15 @@ Exit workflow.
 
 Default is active (`workflow.code_review` schema default is `true`) — only skip when explicitly disabled. This check runs AFTER phase validation so invalid phase errors are shown first.
 
-**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Check `workflow.dispatch_loop.enabled`:
+**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Check `workflow.dispatch_loop.enabled` (do not swallow config errors silently):
 ```bash
-: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "false")
+: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "WARNING: failed to read workflow.dispatch_loop.enabled" >&2; DISPATCH_LOOP="false"; }
 ```
-When `"true"`, invoke `dispatch-loop run` (`--kind code`, appending `--auto` when active, forwarding `${GSD_WS:+--ws=${GSD_WS##* }}`) and present the resulting `DISPATCH-STATE.json` summary (`CONVERGED` / `ESCALATED` / `CONFLICT`), resolving escalations via `dispatch-loop resolve`. When `"false"` (default), continue with the standard flow below.
+When `"true"`, execute:
+```bash
+: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_ARG}" --kind code ${AUTO_FLAG:-} ${GSD_WS:+--ws=${GSD_WS##* }}
+```
+Present the resulting `DISPATCH-STATE.json` summary (`CONVERGED` / `ESCALATED` / `CONFLICT`), resolve escalations via `dispatch-loop resolve`, and **exit the workflow immediately** (do not continue to the standard manual flow below). When `"false"`, continue with the standard flow below.
 </step>
 
 <step name="compute_file_scope">

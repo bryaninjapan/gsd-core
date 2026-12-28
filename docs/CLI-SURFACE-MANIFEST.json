@@ -1156,6 +1156,7 @@
       "flags": {
         "action": "value",
         "auto": "boolean",
+        "force": "boolean",
         "json": "boolean",
         "kind": "value",
         "phase": "value",

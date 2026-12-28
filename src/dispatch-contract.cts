@@ -22,6 +22,7 @@ export type DispatchFailureReason =
   | 'idle_timeout'
   | 'non_zero_exit'
   | 'empty_output'
+  | 'unparseable_output'
   | 'unavailable';
 
 export type DispatchStatus =
@@ -234,31 +235,29 @@ export function deduplicateCrossFormatFindings(
 ): NormalizedFinding[] {
   const result: NormalizedFinding[] = [];
   const indexById = new Map<string, number>();
-  const seenAliases = new Set<string>();
+  const indexByAlias = new Map<string, number>();
+  const isCanonicalReviewId = (id: string): boolean => /^(?:CR|BL|WR|IN)-\d+$/.test(id);
   const pushOrMerge = (f: NormalizedFinding): void => {
     if (f.id && indexById.has(f.id)) {
       const idx = indexById.get(f.id)!;
       result[idx] = mergeFindingMaxSeverity(result[idx], f);
       return;
     }
+    const alias = buildFindingAliasKey(f);
+    if (!isCanonicalReviewId(f.id) && alias && indexByAlias.has(alias)) {
+      const idx = indexByAlias.get(alias)!;
+      result[idx] = mergeFindingMaxSeverity(result[idx], f);
+      return;
+    }
     const idx = result.length;
     result.push(f);
     if (f.id) indexById.set(f.id, idx);
-    const alias = buildFindingAliasKey(f);
-    if (alias) seenAliases.add(alias);
+    if (alias && !indexByAlias.has(alias)) indexByAlias.set(alias, idx);
   };
   for (const f of ledgerFindings) {
     pushOrMerge(f);
   }
-  const isCanonicalReviewId = (id: string): boolean => /^(?:CR|BL|WR|IN)-\d+$/.test(id);
   for (const raw of rawFindings) {
-    if (raw.id && indexById.has(raw.id)) {
-      const idx = indexById.get(raw.id)!;
-      result[idx] = mergeFindingMaxSeverity(result[idx], raw);
-      continue;
-    }
-    const alias = buildFindingAliasKey(raw);
-    if (!isCanonicalReviewId(raw.id) && alias && seenAliases.has(alias)) continue;
     pushOrMerge(raw);
   }
   return result;
@@ -750,18 +749,16 @@ export function parsePlanIssuesToFindings(markdownText: string): NormalizedFindi
     const rawSev = (current.severity ?? current.level ?? 'WARNING').toUpperCase();
     const prefix = rawSev === 'BLOCKER' ? 'BL' : rawSev === 'INFO' ? 'IN' : 'WR';
     const norm = normalizeSeverity(rawSev, prefix);
-    const severity: CanonicalSeverity = norm.severity ?? 'warning';
+    const severity: CanonicalSeverity = norm.severity ?? 'critical';
     const id = current.id || `${prefix}-PLAN-${idx}`;
-    const desc = current.description || current.issue || current.title || '';
-    if (!desc.trim()) {
-      current = null;
-      return;
-    }
+    const rawDesc = current.description || current.issue || current.title || '';
+    const missingDesc = !rawDesc.trim();
+    const desc = missingDesc ? `Issue entry missing description (${id})` : rawDesc;
     out.push({
       id,
       sourceKind: 'plan',
-      severity,
-      preDowngradeSeverity: severity,
+      severity: missingDesc ? 'critical' : severity,
+      preDowngradeSeverity: missingDesc ? 'critical' : severity,
       downgraded: false,
       dimension: current.dimension || 'plan-check',
       ...(current.plan ? { plan: current.plan } : {}),
@@ -771,8 +768,8 @@ export function parsePlanIssuesToFindings(markdownText: string): NormalizedFindi
       description: desc,
       recurrence: 1,
       disposition: 'open',
-      driftDetected: norm.drifted,
-      driftFields: [],
+      driftDetected: norm.drifted || missingDesc,
+      driftFields: missingDesc ? ['description'] : [],
     });
     current = null;
   };
@@ -814,4 +811,54 @@ export function parsePlanIssuesToFindings(markdownText: string): NormalizedFindi
   }
   flush();
   return out;
+}
+
+export type ParseCheckOutputResult =
+  | { readonly ok: true; readonly findings: NormalizedFinding[]; readonly explicitPass: boolean }
+  | { readonly ok: false; readonly reason: 'unparseable_output'; readonly detail: string };
+
+/**
+ * Fail-closed parser for `check` / `code-review` outputs:
+ * rejects unparseable prose that has neither structured findings nor an explicit PASS/clean marker.
+ */
+export function parseCheckOutput(
+  mode: 'plan-check' | 'code-review',
+  rawText: string,
+): ParseCheckOutputResult {
+  const text = rawText.trim();
+  if (!text) {
+    return { ok: false, reason: 'unparseable_output', detail: 'Empty check output' };
+  }
+  if (mode === 'plan-check') {
+    const findings = parsePlanIssuesToFindings(text);
+    if (findings.length > 0) {
+      return { ok: true, findings, explicitPass: false };
+    }
+    const hasExplicitPass =
+      /\b(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES)\b/i.test(text) ||
+      /^status:\s*(?:passed|clean)\b/im.test(text);
+    if (hasExplicitPass) {
+      return { ok: true, findings: [], explicitPass: true };
+    }
+    return {
+      ok: false,
+      reason: 'unparseable_output',
+      detail: 'Plan check output contained neither ## Issues entries nor an explicit PASS marker',
+    };
+  }
+  const findings = parseCurrentReviewFindings(text);
+  if (findings.length > 0) {
+    return { ok: true, findings, explicitPass: false };
+  }
+  const hasExplicitClean =
+    /\b(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\b/i.test(text) ||
+    /^status:\s*(?:clean|passed)\b/im.test(text);
+  if (hasExplicitClean) {
+    return { ok: true, findings: [], explicitPass: true };
+  }
+  return {
+    ok: false,
+    reason: 'unparseable_output',
+    detail: 'Code review output contained neither ### CR/BL/WR/IN-NN findings nor an explicit clean/pass marker',
+  };
 }

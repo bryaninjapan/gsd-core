@@ -68,7 +68,9 @@ export interface DispatchLoopState {
   readonly failureReason: string | null;
   readonly failedStep: 'CHECKING' | 'REVISING' | null;
   readonly verifySkipped?: boolean;
+  readonly verify_skipped?: boolean;
   readonly expectedDirtyFiles?: readonly string[];
+  readonly stateSeq?: number;
 }
 
 export interface ClosedScopeFilterResult {
@@ -136,43 +138,82 @@ const VALID_LOOP_STATES = new Set<LoopStateName>([
   'FAILED',
 ]);
 
-export function loadDispatchState(stateFilePath: string): DispatchLoopState | null {
-  try {
-    const raw = fs.readFileSync(stateFilePath, 'utf8');
-    const parsed = JSON.parse(raw) as DispatchLoopState;
-    if (
-      parsed &&
-      parsed.version === 1 &&
-      (parsed.mode === 'plan-check' || parsed.mode === 'code-review') &&
-      VALID_LOOP_STATES.has(parsed.state) &&
-      typeof parsed.iteration === 'number' &&
-      parsed.iteration >= 0 &&
-      typeof parsed.maxRounds === 'number' &&
-      parsed.maxRounds >= 1 &&
-      typeof parsed.retryCount === 'number' &&
-      parsed.retryCount >= 0 &&
-      typeof parsed.maxTotalRetries === 'number' &&
-      parsed.maxTotalRetries >= 0 &&
-      typeof parsed.conflictCount === 'number' &&
-      parsed.conflictCount >= 0 &&
-      (parsed.failedStep === null || parsed.failedStep === 'CHECKING' || parsed.failedStep === 'REVISING') &&
-      typeof parsed.recurrenceMap === 'object' &&
-      parsed.recurrenceMap !== null &&
-      Array.isArray(parsed.openFindingIds) &&
-      Array.isArray(parsed.round1Findings) &&
-      Array.isArray(parsed.activeFindings) &&
-      Array.isArray(parsed.backlogFindings) &&
-      Array.isArray(parsed.arbitrationHistory)
-    ) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+function isFindingShape(v: unknown): boolean {
+  if (!v || typeof v !== 'object') return false;
+  const f = v as Record<string, unknown>;
+  return (
+    typeof f.id === 'string' &&
+    (f.severity === 'critical' || f.severity === 'warning' || f.severity === 'info')
+  );
 }
 
-export function saveDispatchState(stateFilePath: string, state: DispatchLoopState): void {
+export type LoadDispatchStateResult =
+  | { readonly status: 'missing' }
+  | { readonly status: 'corrupt'; readonly error: string }
+  | { readonly status: 'ok'; readonly state: DispatchLoopState };
+
+export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStateResult {
+  if (!fs.existsSync(stateFilePath)) {
+    return { status: 'missing' };
+  }
+  let parsed: DispatchLoopState;
+  try {
+    const raw = fs.readFileSync(stateFilePath, 'utf8');
+    parsed = JSON.parse(raw) as DispatchLoopState;
+  } catch (err) {
+    return {
+      status: 'corrupt',
+      error: `Corrupt DISPATCH-STATE.json: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (
+    !parsed ||
+    parsed.version !== 1 ||
+    (parsed.mode !== 'plan-check' && parsed.mode !== 'code-review') ||
+    !VALID_LOOP_STATES.has(parsed.state) ||
+    typeof parsed.zeroWarning !== 'boolean' ||
+    typeof parsed.autoMode !== 'boolean' ||
+    !Number.isInteger(parsed.iteration) ||
+    parsed.iteration < 0 ||
+    !Number.isInteger(parsed.maxRounds) ||
+    parsed.maxRounds < 1 ||
+    !Number.isInteger(parsed.retryCount) ||
+    parsed.retryCount < 0 ||
+    !Number.isInteger(parsed.maxTotalRetries) ||
+    parsed.maxTotalRetries < 0 ||
+    !Number.isInteger(parsed.conflictCount) ||
+    parsed.conflictCount < 0 ||
+    (parsed.failedStep !== null && parsed.failedStep !== 'CHECKING' && parsed.failedStep !== 'REVISING') ||
+    typeof parsed.recurrenceMap !== 'object' ||
+    parsed.recurrenceMap === null ||
+    Array.isArray(parsed.recurrenceMap) ||
+    !Array.isArray(parsed.openFindingIds) ||
+    !Array.isArray(parsed.round1Findings) ||
+    !parsed.round1Findings.every(isFindingShape) ||
+    !Array.isArray(parsed.activeFindings) ||
+    !parsed.activeFindings.every(isFindingShape) ||
+    !Array.isArray(parsed.backlogFindings) ||
+    !parsed.backlogFindings.every(isFindingShape) ||
+    !Array.isArray(parsed.arbitrationHistory) ||
+    (parsed.verifySkipped !== undefined && typeof parsed.verifySkipped !== 'boolean') ||
+    (parsed.verify_skipped !== undefined && typeof parsed.verify_skipped !== 'boolean') ||
+    (parsed.expectedDirtyFiles !== undefined &&
+      (!Array.isArray(parsed.expectedDirtyFiles) ||
+        !parsed.expectedDirtyFiles.every((p) => typeof p === 'string')))
+  ) {
+    return { status: 'corrupt', error: 'DISPATCH-STATE.json failed schema validation' };
+  }
+  return { status: 'ok', state: parsed };
+}
+
+export function loadDispatchState(stateFilePath: string): DispatchLoopState | null {
+  const res = loadDispatchStateStrict(stateFilePath);
+  return res.status === 'ok' ? res.state : null;
+}
+
+const LOCK_STALE_MS = 30_000;
+
+export function saveDispatchState(stateFilePath: string, state: DispatchLoopState): DispatchLoopState {
   const dir = path.dirname(stateFilePath);
   fs.mkdirSync(dir, { recursive: true });
   const lockPath = `${stateFilePath}.lock`;
@@ -181,21 +222,59 @@ export function saveDispatchState(stateFilePath: string, state: DispatchLoopStat
   while (lockFd === null) {
     try {
       lockFd = fs.openSync(lockPath, 'wx');
+      fs.writeSync(lockFd, `${process.pid}:${Date.now()}\n`);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
-        const until = Date.now() + 10;
-        while (Date.now() < until) {
-          /* bounded spin wait */
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          /* lock removed concurrently */
         }
-        continue;
+        if (Date.now() < deadline) {
+          const until = Date.now() + 10;
+          while (Date.now() < until) {
+            /* bounded spin wait */
+          }
+          continue;
+        }
       }
       throw err;
     }
   }
+  // Monotonic CAS check against on-disk stateSeq if present
+  const existing = loadDispatchStateStrict(stateFilePath);
+  if (
+    existing.status === 'ok' &&
+    typeof existing.state.stateSeq === 'number' &&
+    typeof state.stateSeq === 'number' &&
+    state.stateSeq < existing.state.stateSeq
+  ) {
+    try {
+      fs.closeSync(lockFd);
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(
+      `Concurrent state modification detected (expected stateSeq >= ${existing.state.stateSeq}, got ${state.stateSeq})`,
+    );
+  }
+  const nextState: DispatchLoopState = {
+    ...state,
+    stateSeq: (existing.status === 'ok' && typeof existing.state.stateSeq === 'number'
+      ? existing.state.stateSeq
+      : state.stateSeq ?? 0) + 1,
+  };
   const tmpPath = `${stateFilePath}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(tmpPath, `${JSON.stringify(nextState, null, 2)}\n`, 'utf8');
     retryRenameSync(tmpPath, stateFilePath);
+    return nextState;
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

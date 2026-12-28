@@ -212,4 +212,128 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(planLoopRes.state.state, 'CONVERGED');
     assert.equal(planCall, 3);
   });
+
+  test('Phase 3 B3/B4/B5/W1/W2/W5: total timeout, unparseable output retry, corrupt state, enabled=false, conflict & verify_skipped', async () => {
+    const { strictReadDispatchLoopConfig } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+
+    // 1. Total timeout kills active output stream
+    const totalWatchdog = createAsyncWatchdogSpawn({
+      idleTimeoutMs: 5_000,
+      pollIntervalMs: 30,
+      totalTimeoutMs: 180,
+    });
+    const totalKill = await totalWatchdog(
+      process.execPath,
+      ['-e', 'setInterval(() => console.log("tick"), 30)'],
+      { cwd: tmpDir },
+    );
+    assert.equal(totalKill.errorCode, 'ETIMEDOUT');
+
+    // 2. Strict config rejects type errors
+    const cfgPath = path.join(tmpDir, '.planning', 'config.json');
+    const origCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, zero_warning: 'true' } },
+      }),
+    );
+    assert.equal(strictReadDispatchLoopConfig(tmpDir).ok, false);
+
+    // 3. enabled: false refuses run unless force: true
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, enabled: false } },
+      }),
+    );
+    const disabledRes = await runDispatchLoopController({ repoRoot: tmpDir, phaseDir, mode: 'plan-check' });
+    assert.equal(disabledRes.ok, false);
+    assert.match(disabledRes.error, /enabled is false/);
+
+    // 4. Corrupt DISPATCH-STATE.json fails closed without resetting
+    fs.writeFileSync(cfgPath, JSON.stringify(origCfg));
+    fs.writeFileSync(path.join(phaseDir, 'DISPATCH-STATE.json'), '{broken json');
+    const corruptRes = await runDispatchLoopController({ repoRoot: tmpDir, phaseDir, mode: 'plan-check' });
+    assert.equal(corruptRes.ok, false);
+    assert.match(corruptRes.error, /Corrupt DISPATCH-STATE/);
+
+    // 5. Unparseable check output triggers retry budget (never CONVERGED) and allow_empty_verify persists verify_skipped
+    fs.unlinkSync(path.join(phaseDir, 'DISPATCH-STATE.json'));
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: {
+          dispatch_loop: {
+            ...origCfg.workflow.dispatch_loop,
+            verify_commands: [],
+            allow_empty_verify: true,
+          },
+        },
+      }),
+    );
+    let unparseCall = 0;
+    const unparseRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        unparseCall += 1;
+        if (unparseCall === 1) {
+          return {
+            status: 0,
+            stdout: `${JSON.stringify({ type: 'text', part: { text: 'Just rambling prose without markers.' } })}\n`,
+            stderr: '',
+            idleTimedOut: false,
+          };
+        }
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(unparseRes.ok, true);
+    assert.equal(unparseRes.verifySkipped, true);
+    assert.equal(unparseRes.state.verify_skipped, true);
+    assert.equal(unparseCall, 2);
+
+    // 6. REVISION_CONFLICT writes REVIEWS.md slot and transitions to CONFLICT
+    fs.unlinkSync(path.join(phaseDir, 'DISPATCH-STATE.json'));
+    let confCall = 0;
+    const confRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        confCall += 1;
+        if (confCall === 1) {
+          return {
+            status: 0,
+            stdout: `${JSON.stringify({ type: 'text', part: { text: '## Issues\n- severity: BLOCKER\n  plan: 03-01\n  task: Task 1\n  required_property: Prop X\n  description: Needs X\n' } })}\n`,
+            stderr: '',
+            idleTimedOut: false,
+          };
+        }
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: '- [ ] REVISION_CONFLICT scope/03-01 — required_property: Prop X | conflicts with: D-01 | alternatives: Drop X' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(confRes.ok, false);
+    assert.equal(confRes.state.state, 'CONFLICT');
+    assert.match(fs.readFileSync(path.join(phaseDir, 'REVIEWS.md'), 'utf8'), /REVISION_CONFLICT/);
+  });
 });

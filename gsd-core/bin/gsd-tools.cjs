@@ -5590,8 +5590,11 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
   if (fs.existsSync(phasesRoot)) {
     const pad = String(phaseArg).padStart(2, '0');
     const entries = fs.readdirSync(phasesRoot);
-    const match = entries.find((e) => e === phaseArg || e.startsWith(`${pad}-`) || e.startsWith(`${phaseArg}-`));
-    if (match) phaseDir = nodePath.join(phasesRoot, match);
+    const matches = entries.filter((e) => e === phaseArg || e.startsWith(`${pad}-`) || e.startsWith(`${phaseArg}-`));
+    if (matches.length > 1) {
+      error(`dispatch-loop: ambiguous phase "${phaseArg}" matched multiple directories: ${matches.join(', ')}`);
+    }
+    if (matches.length === 1) phaseDir = nodePath.join(phasesRoot, matches[0]);
   }
   if (!phaseDir) {
     error(`dispatch-loop: phase directory not found for phase ${phaseArg}`);
@@ -5599,28 +5602,50 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
   const statePath = nodePath.join(phaseDir, 'DISPATCH-STATE.json');
   const loopLib = require('./lib/dispatch-loop.cjs');
   const laneLib = require('./lib/dispatch-lane.cjs');
+  const secLib = require('./lib/security.cjs');
 
   if (sub === 'status') {
-    const state = loopLib.loadDispatchState(statePath);
-    output({ ok: true, found: state !== null, statePath, state }, raw);
+    const loaded = loopLib.loadDispatchStateStrict(statePath);
+    if (loaded.status === 'corrupt') {
+      error(`dispatch-loop status: ${loaded.error}`);
+    }
+    output({ ok: true, found: loaded.status === 'ok', statePath, state: loaded.status === 'ok' ? loaded.state : null }, raw);
     return;
   }
 
   if (sub === 'resolve') {
     const action = parsed.action;
     const resolution = parsed.resolution || 'User resolved via CLI';
-    const current = loopLib.loadDispatchState(statePath);
-    if (!current) {
+    const loaded = loopLib.loadDispatchStateStrict(statePath);
+    if (loaded.status === 'missing') {
       error(`dispatch-loop resolve: no DISPATCH-STATE.json at ${statePath}`);
     }
+    if (loaded.status === 'corrupt') {
+      error(`dispatch-loop resolve: ${loaded.error}`);
+    }
+    const current = loaded.state;
     let next;
     if (action === 'conflict') {
       next = loopLib.resolveConflict(current, resolution);
       const slotRel = parsed.slot || 'REVIEWS.md';
-      const slotPath = nodePath.resolve(phaseDir, slotRel);
+      const slotPath = secLib.tryWithinRoot(slotRel, phaseDir, secLib.PathAcceptance.RelativeOnly);
+      if (slotPath === null) {
+        error(`dispatch-loop resolve: --slot escapes phase directory: ${slotRel}`);
+      }
       if (fs.existsSync(slotPath)) {
         const md = fs.readFileSync(slotPath, 'utf8');
-        const updatedMd = md.replace(/^([ \t]*)- \[ \] REVISION_CONFLICT\b/gm, '$1- [x] REVISION_CONFLICT');
+        const targetProp = current.pendingConflict && current.pendingConflict.requiredProperty;
+        const updatedMd = md
+          .split(/\r?\n/)
+          .map((line) => {
+            if (/^[ \t]*- \[ \] REVISION_CONFLICT\b/.test(line)) {
+              if (!targetProp || line.includes(targetProp)) {
+                return line.replace('- [ ] REVISION_CONFLICT', '- [x] REVISION_CONFLICT');
+              }
+            }
+            return line;
+          })
+          .join('\n');
         if (updatedMd !== md) fs.writeFileSync(slotPath, updatedMd, 'utf8');
       }
     } else if (action === 'proceed' || action === 'adjust') {
@@ -5628,8 +5653,8 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
     } else {
       error('dispatch-loop resolve: --action <proceed|adjust|conflict> is required');
     }
-    loopLib.saveDispatchState(statePath, next);
-    output({ ok: true, state: next }, raw);
+    const saved = loopLib.saveDispatchState(statePath, next);
+    output({ ok: true, state: saved }, raw);
     return;
   }
 
@@ -5639,14 +5664,19 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
       error(`dispatch-loop run: invalid --kind "${kind}" (expected plan|code)`);
     }
     const autoMode = parsed.auto === true;
+    const force = parsed.force === true;
     const res = await laneLib.runDispatchLoopController({
       repoRoot: cwd,
       phaseDir,
       mode: kind === 'plan' ? 'plan-check' : 'code-review',
       autoMode,
+      force,
     });
-    if (res.error) {
+    if (res.error && !res.state) {
       error(res.error);
+    }
+    if (!res.ok) {
+      process.exitCode = 1;
     }
     output(res, raw);
     return;

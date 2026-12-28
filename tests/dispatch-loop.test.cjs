@@ -60,7 +60,7 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     assert.equal(st.state, 'REVISING');
     assert.equal(st.prevIssueCount, 2);
 
-    saveDispatchState(statePath, st);
+    st = saveDispatchState(statePath, st);
     const loaded = loadDispatchState(statePath);
     assert.deepEqual(loaded, st);
 
@@ -339,5 +339,48 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     const statePath = path.join(tmpDir, 'bad-failedstep-state.json');
     nodeFs.writeFileSync(statePath, JSON.stringify({ ...pl, failedStep: 'BOGUS' }));
     assert.equal(loadDispatchState(statePath), null);
+  });
+
+  test('Phase 3 B4/W6/W7: strict state validation, retryCount reset, CAS seq, and zero_warning backlog gate', () => {
+    const {
+      loadDispatchStateStrict,
+      saveDispatchState,
+    } = require('../gsd-core/bin/lib/dispatch-loop.cjs');
+    const nodeFs = require('node:fs');
+
+    const missing = loadDispatchStateStrict(path.join(tmpDir, 'does-not-exist.json'));
+    assert.equal(missing.status, 'missing');
+
+    const badPath = path.join(tmpDir, 'corrupt.json');
+    nodeFs.writeFileSync(badPath, '{not json');
+    assert.equal(loadDispatchStateStrict(badPath).status, 'corrupt');
+
+    // retryCount resets to 0 on round advance
+    let st = createInitialLoopState('code-review', { zeroWarning: true, maxTotalRetries: 2 });
+    st = startLoop(st);
+    st = recordCheckOutcome(st, { kind: 'ok', slug: 'opencode' });
+    st = evaluateRound(st, [makeFinding({ id: 'CR-01', evidenceFile: 'src/a.ts', evidenceLine: 1 })]);
+    st = recordRevisionOutcome(st, { kind: 'failed', status: { kind: 'dispatch_failed', slug: 'opencode', reason: 'timeout', detail: 't' } });
+    st = retryFailedStep(st, 'REVISING');
+    assert.equal(st.retryCount, 1);
+    st = recordRevisionOutcome(st, { kind: 'revised' });
+    assert.equal(st.retryCount, 0);
+
+    // Out-of-scope finding goes to backlogFindings without blocking CONVERGED (LOOP-03 item 3)
+    st = recordCheckOutcome(st, { kind: 'ok', slug: 'opencode' });
+    st = evaluateRound(
+      st,
+      [makeFinding({ id: 'WR-88', severity: 'warning', preDowngradeSeverity: 'warning', evidenceFile: 'src/untouched.ts', evidenceLine: 1 })],
+      { fixerDiffFiles: ['src/a.ts'] },
+    );
+    assert.equal(st.state, 'CONVERGED');
+    assert.equal(st.backlogFindings.length, 1);
+
+    // CAS stateSeq rejects stale write
+    const seqPath = path.join(tmpDir, 'seq.json');
+    saveDispatchState(seqPath, st);
+    const saved = loadDispatchStateStrict(seqPath).state;
+    saveDispatchState(seqPath, saved);
+    assert.throws(() => saveDispatchState(seqPath, { ...saved, stateSeq: 1 }), /Concurrent state modification/);
   });
 });

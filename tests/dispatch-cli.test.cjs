@@ -102,4 +102,65 @@ describe('dispatch-cli (WIRE-01)', () => {
     const setIdle = runGsdTools('config-set workflow.dispatch_loop.idle_timeout_ms 45000', tmpDir);
     assert.equal(setIdle.success, true, setIdle.error);
   });
+
+  test('WIRE-01 W3/B4: status rejects corrupt state, resolve blocks --slot traversal and checks off pendingConflict', async () => {
+    const statePath = path.join(phaseDir, 'DISPATCH-STATE.json');
+    fs.writeFileSync(statePath, '{corrupt');
+    const badStatus = await runGsdToolsAsync('dispatch-loop status --phase 3', tmpDir);
+    assert.equal(badStatus.success, false);
+
+    // Seed CONFLICT + REVIEWS.md and reject --slot traversal
+    const { createInitialLoopState, startLoop, recordCheckOutcome, evaluateRound, recordRevisionOutcome, saveDispatchState } =
+      require('../gsd-core/bin/lib/dispatch-loop.cjs');
+    let st = createInitialLoopState('plan-check', { maxRounds: 3 });
+    st = startLoop(st);
+    st = recordCheckOutcome(st, { kind: 'ok', slug: 'opencode' });
+    st = evaluateRound(st, [
+      {
+        id: 'P-01',
+        sourceKind: 'plan',
+        severity: 'critical',
+        preDowngradeSeverity: 'critical',
+        downgraded: false,
+        dimension: 'scope',
+        plan: '03-01',
+        requiredProperty: 'Prop A',
+        description: 'Conflict test',
+        recurrence: 1,
+        disposition: 'open',
+        driftDetected: false,
+        driftFields: [],
+      },
+    ]);
+    st = recordRevisionOutcome(st, {
+      kind: 'conflict',
+      conflict: {
+        dimension: 'scope',
+        target: '03-01',
+        requiredProperty: 'Prop A',
+        conflictsWith: 'D-01',
+        alternatives: 'Drop Prop A',
+      },
+    });
+    saveDispatchState(statePath, st);
+    fs.writeFileSync(
+      path.join(phaseDir, 'REVIEWS.md'),
+      '- [ ] REVISION_CONFLICT scope/03-01 — required_property: Prop A | conflicts with: D-01 | alternatives: Drop Prop A\n- [ ] REVISION_CONFLICT scope/03-01 — required_property: Other | conflicts with: D-02 | alternatives: Keep\n',
+    );
+
+    const traversal = await runGsdToolsAsync(
+      'dispatch-loop resolve --phase 3 --action conflict --slot ../../evil.md --resolution "ok"',
+      tmpDir,
+    );
+    assert.equal(traversal.success, false);
+
+    const okResolve = await runGsdToolsAsync(
+      'dispatch-loop resolve --phase 3 --action conflict --slot REVIEWS.md --resolution "Keep D-01"',
+      tmpDir,
+    );
+    assert.equal(okResolve.success, true, okResolve.error);
+    const reviewsAfter = fs.readFileSync(path.join(phaseDir, 'REVIEWS.md'), 'utf8');
+    assert.match(reviewsAfter, /- \[x\] REVISION_CONFLICT scope\/03-01 — required_property: Prop A/);
+    assert.match(reviewsAfter, /- \[ \] REVISION_CONFLICT scope\/03-01 — required_property: Other/);
+  });
 });

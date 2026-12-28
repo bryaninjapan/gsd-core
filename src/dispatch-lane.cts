@@ -9,8 +9,7 @@ import {
   deduplicateCrossFormatFindings,
   loadOpenFindingsWithHistory,
   mapLaneOutcomeToDispatchStatus,
-  parseCurrentReviewFindings,
-  parsePlanIssuesToFindings,
+  parseCheckOutput,
   verifyFindingEvidence,
   type DispatchStatus,
   type LaneExecOutcome,
@@ -20,7 +19,7 @@ import {
   countOpenConflictsInSlot,
   createInitialLoopState,
   evaluateRound,
-  loadDispatchState,
+  loadDispatchStateStrict,
   recordAuditViolation,
   recordCheckOutcome,
   recordRevisionOutcome,
@@ -44,6 +43,8 @@ import {
 import { REVIEWER_LANES } from './review-lane-descriptor.cjs';
 import { applyPromptOverride, refuseIfOverCap, resolveLanePlan } from './review-lane-invocation.cjs';
 import { runLane, type LaneRunResult, type RunnerDeps, type SpawnOutcome } from './review-lane-runner.cjs';
+import { resolveExecutableBinary } from './shell-command-projection.cjs';
+import { readOnlyGitEnv } from './read-only-git-env.cjs';
 
 export type DispatchRole = 'check' | 'revise' | 'code-review' | 'code-fixer';
 
@@ -52,7 +53,8 @@ export const DEFAULT_IDLE_POLL_MS = 2_000;
 export const DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS = 300_000;
 const PROBE_TIMEOUT_MS = 10_000;
 const KILL_TREE_TIMEOUT_MS = 5_000;
-const MAX_PROMPT_SOURCE_BYTES = 32_768;
+const HARD_SETTLE_GRACE_MS = 2_000;
+const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 
 export interface AsyncSpawnResult extends SpawnOutcome {
   readonly idleTimedOut: boolean;
@@ -98,47 +100,117 @@ export interface DispatchLoopRuntimeConfig {
   readonly model?: string;
 }
 
-function readNum(val: unknown, fallback: number, min: number): number {
-  return typeof val === 'number' && Number.isFinite(val) && val >= min ? val : fallback;
+function readNumStrict(
+  obj: Record<string, unknown>,
+  key: string,
+  fallback: number,
+  min: number,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const val = obj[key];
+  if (val === undefined) return { ok: true, value: fallback };
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < min) {
+    return { ok: false, error: `Invalid config workflow.dispatch_loop.${key}: expected number >= ${min}` };
+  }
+  return { ok: true, value: val };
 }
 
-/** Read `workflow.dispatch_loop.*` and `review.timeouts.opencode` via `config-loader.cts`. */
-export function readDispatchLoopConfig(repoRoot: string): DispatchLoopRuntimeConfig {
-  let raw: Record<string, unknown> = {};
+function readBoolStrict(
+  obj: Record<string, unknown>,
+  key: string,
+  fallback: boolean,
+): { ok: true; value: boolean } | { ok: false; error: string } {
+  const val = obj[key];
+  if (val === undefined) return { ok: true, value: fallback };
+  if (typeof val !== 'boolean') {
+    return { ok: false, error: `Invalid config workflow.dispatch_loop.${key}: expected boolean` };
+  }
+  return { ok: true, value: val };
+}
+
+/** Strict fail-closed config reader for `workflow.dispatch_loop.*`. */
+export function strictReadDispatchLoopConfig(
+  repoRoot: string,
+): { readonly ok: true; readonly config: DispatchLoopRuntimeConfig } | { readonly ok: false; readonly error: string } {
+  let raw: Record<string, unknown>;
   try {
     raw = configLoader.loadConfig(resolveProjectContext(repoRoot), { persist: false });
-  } catch {
-    raw = {};
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Failed to load config: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
   const workflow = (raw.workflow && typeof raw.workflow === 'object' ? raw.workflow : {}) as Record<string, unknown>;
   const dlSource =
-    raw.dispatch_loop && typeof raw.dispatch_loop === 'object'
+    raw.dispatch_loop !== undefined && raw.dispatch_loop !== null
       ? raw.dispatch_loop
       : workflow.dispatch_loop;
+  if (dlSource !== undefined && dlSource !== null && (typeof dlSource !== 'object' || Array.isArray(dlSource))) {
+    return { ok: false, error: 'Invalid config workflow.dispatch_loop: expected object' };
+  }
   const dl = (dlSource && typeof dlSource === 'object' ? dlSource : {}) as Record<string, unknown>;
+
+  const enabled = readBoolStrict(dl, 'enabled', false);
+  if (!enabled.ok) return enabled;
+  const zeroWarning = readBoolStrict(dl, 'zero_warning', false);
+  if (!zeroWarning.ok) return zeroWarning;
+  const allowEmptyVerify = readBoolStrict(dl, 'allow_empty_verify', false);
+  if (!allowEmptyVerify.ok) return allowEmptyVerify;
+  const maxRounds = readNumStrict(dl, 'max_rounds', 3, 1);
+  if (!maxRounds.ok) return maxRounds;
+  const maxFixerFiles = readNumStrict(dl, 'max_fixer_files', 5, 1);
+  if (!maxFixerFiles.ok) return maxFixerFiles;
+  const maxTotalRetries = readNumStrict(dl, 'max_total_retries', 2, 0);
+  if (!maxTotalRetries.ok) return maxTotalRetries;
+  const verifyTimeoutMs = readNumStrict(dl, 'verify_timeout_ms', 120_000, 100);
+  if (!verifyTimeoutMs.ok) return verifyTimeoutMs;
+  const idleTimeoutMs = readNumStrict(dl, 'idle_timeout_ms', DEFAULT_IDLE_TIMEOUT_MS, 50);
+  if (!idleTimeoutMs.ok) return idleTimeoutMs;
+
+  if (dl.verify_commands !== undefined && !Array.isArray(dl.verify_commands)) {
+    return { ok: false, error: 'Invalid config workflow.dispatch_loop.verify_commands: expected string[]' };
+  }
+  const rawVerify = Array.isArray(dl.verify_commands) ? dl.verify_commands : [];
+  if (!rawVerify.every((c) => typeof c === 'string')) {
+    return { ok: false, error: 'Invalid config workflow.dispatch_loop.verify_commands: all entries must be strings' };
+  }
+  const verifyCommands = rawVerify.map((c) => c.trim()).filter(Boolean);
+
   const review = (raw.review && typeof raw.review === 'object' ? raw.review : {}) as Record<string, unknown>;
   const timeouts = (
     review.timeouts && typeof review.timeouts === 'object' ? review.timeouts : {}
   ) as Record<string, unknown>;
   const models = (review.models && typeof review.models === 'object' ? review.models : {}) as Record<string, unknown>;
-
-  const verifyCommands = Array.isArray(dl.verify_commands)
-    ? dl.verify_commands.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-    : [];
+  const totalTimeoutMs =
+    typeof timeouts.opencode === 'number' && Number.isFinite(timeouts.opencode) && timeouts.opencode >= 100
+      ? timeouts.opencode
+      : DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS;
 
   return {
-    enabled: dl.enabled === true,
-    zeroWarning: dl.zero_warning === true,
-    maxRounds: readNum(dl.max_rounds, 3, 1),
-    maxFixerFiles: readNum(dl.max_fixer_files, 5, 1),
-    maxTotalRetries: readNum(dl.max_total_retries, 2, 0),
-    verifyCommands,
-    verifyTimeoutMs: readNum(dl.verify_timeout_ms, 120_000, 100),
-    allowEmptyVerify: dl.allow_empty_verify === true,
-    idleTimeoutMs: readNum(dl.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS, 50),
-    totalTimeoutMs: readNum(timeouts.opencode, DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS, 100),
-    ...(typeof models.opencode === 'string' && models.opencode.trim() ? { model: models.opencode.trim() } : {}),
+    ok: true,
+    config: {
+      enabled: enabled.value,
+      zeroWarning: zeroWarning.value,
+      maxRounds: maxRounds.value,
+      maxFixerFiles: maxFixerFiles.value,
+      maxTotalRetries: maxTotalRetries.value,
+      verifyCommands,
+      verifyTimeoutMs: verifyTimeoutMs.value,
+      allowEmptyVerify: allowEmptyVerify.value,
+      idleTimeoutMs: idleTimeoutMs.value,
+      totalTimeoutMs,
+      ...(typeof models.opencode === 'string' && models.opencode.trim() ? { model: models.opencode.trim() } : {}),
+    },
   };
+}
+
+/** Read `workflow.dispatch_loop.*` and `review.timeouts.opencode` via `config-loader.cts`. */
+export function readDispatchLoopConfig(repoRoot: string): DispatchLoopRuntimeConfig {
+  const res = strictReadDispatchLoopConfig(repoRoot);
+  if (!res.ok) {
+    throw new Error(res.error);
+  }
+  return res.config;
 }
 
 /** Probe installed `opencode` binary and `--agent plan` read-only capability. */
@@ -209,27 +281,43 @@ export function createAsyncWatchdogSpawn(
       const pollIntervalMs = opts.pollIntervalMs ?? defaults.pollIntervalMs ?? DEFAULT_IDLE_POLL_MS;
       const totalTimeoutMs = opts.totalTimeoutMs ?? defaults.totalTimeoutMs ?? DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS;
 
-      const child = spawn(binary, [...argv], {
+      let spawnBin = binary;
+      let spawnArgv = [...argv];
+      if (process.platform === 'win32' && binary !== process.execPath) {
+        const resolved = resolveExecutableBinary(binary) ?? binary;
+        if (/\.(?:cmd|bat)$/i.test(resolved)) {
+          spawnBin = process.env.ComSpec || 'cmd.exe';
+          spawnArgv = ['/d', '/s', '/c', resolved, ...argv];
+        } else {
+          spawnBin = resolved;
+        }
+      }
+
+      const child = spawn(spawnBin, spawnArgv, {
         cwd: opts.cwd,
         env: opts.env ? { ...process.env, ...opts.env } : process.env,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
-        shell: process.platform === 'win32' && binary !== process.execPath,
+        shell: false,
       });
 
       let stdout = '';
       let stderr = '';
-      let totalBytes = 0;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
       let lastActivityAt = Date.now();
       let settled = false;
       let idleTimedOut = false;
       let totalTimedOut = false;
+      let killAttempted = false;
+      let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
       const finish = (status: number | null, errorCode?: string): void => {
         if (settled) return;
         settled = true;
         clearInterval(pollTimer);
         clearTimeout(totalTimer);
+        if (settleTimer) clearTimeout(settleTimer);
         resolve({
           status,
           stdout,
@@ -240,7 +328,8 @@ export function createAsyncWatchdogSpawn(
       };
 
       const terminateChild = (isIdle: boolean): void => {
-        if (settled) return;
+        if (settled || killAttempted) return;
+        killAttempted = true;
         if (isIdle) idleTimedOut = true;
         else totalTimedOut = true;
         killProcessTree(child.pid, () => {
@@ -250,6 +339,9 @@ export function createAsyncWatchdogSpawn(
             /* ignore already exited */
           }
         });
+        settleTimer = setTimeout(() => {
+          finish(null, 'ETIMEDOUT');
+        }, HARD_SETTLE_GRACE_MS);
       };
 
       const pollTimer = setInterval(() => {
@@ -264,16 +356,24 @@ export function createAsyncWatchdogSpawn(
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
         const str = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        stdout += str;
-        totalBytes += Buffer.byteLength(str);
         lastActivityAt = Date.now();
+        if (stdoutBytes < MAX_CAPTURE_BYTES) {
+          const remain = MAX_CAPTURE_BYTES - stdoutBytes;
+          const slice = Buffer.byteLength(str) <= remain ? str : Buffer.from(str).subarray(0, remain).toString('utf8');
+          stdout += slice;
+          stdoutBytes += Buffer.byteLength(slice);
+        }
       });
 
       child.stderr?.on('data', (chunk: Buffer | string) => {
         const str = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        stderr += str;
-        totalBytes += Buffer.byteLength(str);
         lastActivityAt = Date.now();
+        if (stderrBytes < MAX_CAPTURE_BYTES) {
+          const remain = MAX_CAPTURE_BYTES - stderrBytes;
+          const slice = Buffer.byteLength(str) <= remain ? str : Buffer.from(str).subarray(0, remain).toString('utf8');
+          stderr += slice;
+          stderrBytes += Buffer.byteLength(slice);
+        }
       });
 
       child.on('error', (err: NodeJS.ErrnoException) => {
@@ -294,17 +394,31 @@ export function createAsyncWatchdogSpawn(
       } else if (child.stdin) {
         child.stdin.end();
       }
-      void totalBytes;
     });
 }
 
-/** Assemble role-specific prompt from `gsd-core/agents/gsd-*.md` and `references/revision-loop.md`. */
+function resolveInstallRoot(repoRoot: string): string {
+  const candidates = [
+    path.resolve(__dirname, '..', '..', '..'),
+    path.resolve(__dirname, '..', '..'),
+    repoRoot,
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(path.join(c, 'agents', 'gsd-plan-checker.md'))) {
+      return c;
+    }
+  }
+  return repoRoot;
+}
+
+/** Assemble role-specific prompt from installed `agents/gsd-*.md` and `gsd-core/references/revision-loop.md`. */
 export function assembleRolePrompt(opts: {
   readonly repoRoot: string;
   readonly phaseDir: string;
   readonly role: DispatchRole;
   readonly zeroWarning: boolean;
   readonly openFindings: readonly NormalizedFinding[];
+  readonly allowedPaths?: readonly string[];
   readonly extraInstructions?: string;
 }): string {
   const agentFileMap: Record<DispatchRole, string> = {
@@ -313,25 +427,38 @@ export function assembleRolePrompt(opts: {
     'code-review': 'gsd-code-reviewer.md',
     'code-fixer': 'gsd-code-fixer.md',
   };
-  const readBounded = (absPath: string): string => {
-    try {
-      const buf = fs.readFileSync(absPath);
-      return buf.subarray(0, MAX_PROMPT_SOURCE_BYTES).toString('utf8');
-    } catch {
-      return '';
-    }
-  };
-  const agentPrompt = readBounded(path.join(opts.repoRoot, 'agents', agentFileMap[opts.role]));
-  const revLoopRef = readBounded(path.join(opts.repoRoot, 'gsd-core', 'references', 'revision-loop.md'));
+  const installRoot = resolveInstallRoot(opts.repoRoot);
+  const agentPath = path.join(installRoot, 'agents', agentFileMap[opts.role]);
+  const revLoopPath = path.join(installRoot, 'gsd-core', 'references', 'revision-loop.md');
+  if (!fs.existsSync(agentPath)) {
+    throw new Error(`Missing agent specification at ${agentPath}`);
+  }
+  if (!fs.existsSync(revLoopPath)) {
+    throw new Error(`Missing revision-loop reference at ${revLoopPath}`);
+  }
+  const agentPrompt = fs.readFileSync(agentPath, 'utf8');
+  const revLoopRef = fs.readFileSync(revLoopPath, 'utf8');
+
   const findingsBlock = opts.openFindings
     .map((f) => `- [${f.severity}] ${f.id}: ${f.description}${f.evidenceFile ? ` (${f.evidenceFile}:${f.evidenceLine ?? 1})` : ''}`)
     .join('\n');
 
+  const outputContract =
+    opts.role === 'check'
+      ? '## Required Output Format\nEmit either structured `## Issues` YAML items (`severity: BLOCKER|WARNING|INFO`, `plan`, `task`, `required_property`, `description`) or explicit `## Result\\nPASSED`.'
+      : opts.role === 'code-review'
+        ? '## Required Output Format\nEmit either `### CR|BL|WR|IN-NN: <title>` findings with `file:line` citations or explicit `## Summary\\nNo issues found.`.'
+        : '';
+
   const parts = [
     `# Dispatch Role: ${opts.role}`,
     `Phase directory: ${opts.phaseDir}`,
-    agentPrompt ? `## Agent Specification\n${agentPrompt}` : '',
-    revLoopRef ? `## Revision Loop Reference\n${revLoopRef}` : '',
+    opts.allowedPaths && opts.allowedPaths.length > 0
+      ? `Allowed paths: ${opts.allowedPaths.join(', ')}`
+      : 'Allowed paths: NONE (read-only role)',
+    outputContract,
+    `## Agent Specification\n${agentPrompt}`,
+    `## Revision Loop Reference\n${revLoopRef}`,
     findingsBlock ? `## Open Findings\n${findingsBlock}` : '',
     opts.zeroWarning && (opts.role === 'revise' || opts.role === 'code-fixer')
       ? '## Strict Zero-Warning Rule\n`zero_warning: true` is active. Do NOT use "explain why acceptable" to skip any WARNING or BLOCKER. Fix every open BLOCKER and WARNING.'
@@ -375,8 +502,15 @@ export function resolveDispatchIsolationOrAbort(
   try {
     const parsed = JSON.parse((res.stdout ?? '').trim()) as { isolation?: string };
     const mode = parsed.isolation;
-    if (mode === 'none' || mode === 'harness-worktree' || mode === 'orchestrator-worktree') {
+    if (mode === 'none') {
       return { ok: true, mode };
+    }
+    if (mode === 'harness-worktree' || mode === 'orchestrator-worktree') {
+      return {
+        ok: false,
+        mode,
+        reason: `Worktree isolation (${mode}) is not supported by dispatch-lane yet (fail-closed; use none)`,
+      };
     }
     return { ok: false, mode: 'unknown', reason: `Unsupported or unknown dispatch-isolation: ${String(mode)}` };
   } catch (err) {
@@ -429,6 +563,7 @@ export interface ExecuteRoleOptions {
   readonly openFindings: readonly NormalizedFinding[];
   readonly expectedDirtyFiles?: readonly string[];
   readonly readOnlyAgentSupported?: boolean;
+  readonly snapshotDir?: string;
   readonly asyncSpawn?: AsyncSpawnFn;
   readonly isolationOverride?: () => IsolationResolution;
   readonly hasBinaryOverride?: (name: string) => boolean;
@@ -462,7 +597,9 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
   }
 
   const isReadOnly = opts.role === 'check' || opts.role === 'code-review';
-  const snapshotDir = path.join(opts.repoRoot, '.planning', '.dispatch-snapshots');
+  const snapshotDir =
+    opts.snapshotDir ??
+    path.join(opts.repoRoot, '.planning', '.dispatch-snapshots', path.basename(opts.phaseDir));
   const extraProtectedPaths = collectExtraProtectedPaths(opts.repoRoot, opts.phaseDir, opts.stateFilePath, opts.role);
 
   let allowedPaths: string[] = [];
@@ -519,13 +656,28 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
     };
   }
 
-  const promptText = assembleRolePrompt({
-    repoRoot: opts.repoRoot,
-    phaseDir: opts.phaseDir,
-    role: opts.role,
-    zeroWarning: opts.config.zeroWarning,
-    openFindings: opts.openFindings,
-  });
+  let promptText: string;
+  try {
+    promptText = assembleRolePrompt({
+      repoRoot: opts.repoRoot,
+      phaseDir: opts.phaseDir,
+      role: opts.role,
+      zeroWarning: opts.config.zeroWarning,
+      openFindings: opts.openFindings,
+      allowedPaths,
+    });
+  } catch (err) {
+    return {
+      dispatchStatus: {
+        kind: 'dispatch_failed',
+        slug: 'opencode',
+        reason: 'unavailable',
+        detail: err instanceof Error ? err.message : String(err),
+      },
+      rawOutput: '',
+      touchedFiles: [],
+    };
+  }
   const promptPath = path.join(snapshotDir, `prompt-${opts.role}.md`);
   fs.mkdirSync(snapshotDir, { recursive: true });
   fs.writeFileSync(promptPath, promptText, 'utf8');
@@ -582,6 +734,19 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
     }
   }
 
+  if (planWithPrompt.transport !== 'spawn') {
+    return {
+      dispatchStatus: {
+        kind: 'dispatch_failed',
+        slug: 'opencode',
+        reason: 'unavailable',
+        detail: `Unsupported lane transport "${planWithPrompt.transport}" (expected spawn)`,
+      },
+      rawOutput: '',
+      touchedFiles: [],
+    };
+  }
+
   const asyncSpawn =
     opts.asyncSpawn ??
     createAsyncWatchdogSpawn({
@@ -589,15 +754,12 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
       totalTimeoutMs: opts.config.totalTimeoutMs,
     });
 
-  let captured: AsyncSpawnResult = { status: 1, stdout: '', stderr: 'not run', idleTimedOut: false };
-  if (planWithPrompt.transport === 'spawn') {
-    captured = await asyncSpawn(planWithPrompt.binary, planWithPrompt.argv, {
-      cwd: opts.repoRoot,
-      input: promptText,
-      idleTimeoutMs: opts.config.idleTimeoutMs,
-      totalTimeoutMs: opts.config.totalTimeoutMs,
-    });
-  }
+  const captured = await asyncSpawn(planWithPrompt.binary, planWithPrompt.argv, {
+    cwd: opts.repoRoot,
+    input: promptText,
+    idleTimeoutMs: opts.config.idleTimeoutMs,
+    totalTimeoutMs: opts.config.totalTimeoutMs,
+  });
 
   const deps: RunnerDeps = {
     spawn: () => ({
@@ -660,11 +822,12 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
   }
 
   if (!isReadOnly && dispatchStatus.kind === 'dispatch_failed') {
-    revertWriteRoleGuard(guardPrep.guard);
+    const revertedOk = revertWriteRoleGuard(guardPrep.guard);
     return {
       dispatchStatus,
       rawOutput: extractedOutput,
       touchedFiles: [],
+      ...(!revertedOk ? { guardViolation: 'Write-role failed and revert to git_before failed' } : {}),
     };
   }
 
@@ -674,17 +837,17 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
       .map((f) => f.evidenceFile as string);
     const apiAudit = detectPublicApiChanges(opts.repoRoot, guardPrep.guard.gitBefore, audit.touchedFiles, allowedApiFiles);
     if (apiAudit.violated) {
-      revertWriteRoleGuard(guardPrep.guard);
+      const revertedOk = revertWriteRoleGuard(guardPrep.guard);
       return {
         dispatchStatus: {
           kind: 'dispatch_failed',
           slug: 'opencode',
           reason: 'unavailable',
-          detail: `Unrequested public API export change in: ${apiAudit.unauthorizedApiFiles.join(', ')}`,
+          detail: `Unrequested public API export change in: ${apiAudit.unauthorizedApiFiles.join(', ')}${revertedOk ? '' : ' (revert failed)'}`,
         },
         rawOutput: extractedOutput,
         touchedFiles: [],
-        guardViolation: `Public API modified: ${apiAudit.unauthorizedApiFiles.join(', ')}`,
+        guardViolation: `Public API modified: ${apiAudit.unauthorizedApiFiles.join(', ')}${revertedOk ? '' : ' (revert failed)'}`,
       };
     }
   }
@@ -701,6 +864,7 @@ export interface ControllerOptions {
   readonly phaseDir: string;
   readonly mode: LoopMode;
   readonly autoMode?: boolean;
+  readonly force?: boolean;
   readonly asyncSpawn?: AsyncSpawnFn;
   readonly isolationOverride?: () => IsolationResolution;
   readonly hasBinaryOverride?: (name: string) => boolean;
@@ -739,15 +903,104 @@ function parseRevisionConflictFromOutput(rawOutput: string): RevisionConflict | 
   };
 }
 
+function listGitDirtyRelPaths(repoRoot: string): string[] {
+  const res = spawnSync('git', ['status', '--porcelain', '-z', '-uall'], {
+    cwd: repoRoot,
+    env: readOnlyGitEnv(),
+    encoding: 'utf8',
+    timeout: PROBE_TIMEOUT_MS,
+    maxBuffer: MAX_CAPTURE_BYTES,
+  });
+  if ((res.status ?? 1) !== 0) return [];
+  const out: string[] = [];
+  const tokens = (res.stdout ?? '').split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    out.push(entry.slice(3).replace(/\\/g, '/'));
+    if (code[0] === 'R' || code[0] === 'C') i += 1;
+  }
+  return out;
+}
+
+function acquireControllerLock(phaseDir: string): () => void {
+  fs.mkdirSync(phaseDir, { recursive: true });
+  const lockPath = path.join(phaseDir, 'DISPATCH-LOOP.lock');
+  let fd: number;
+  try {
+    fd = fs.openSync(lockPath, 'wx');
+    fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') {
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 30_000) {
+          fs.unlinkSync(lockPath);
+          fd = fs.openSync(lockPath, 'wx');
+          fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+        } else {
+          throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
+        }
+      } catch (inner) {
+        if ((inner as Error).message.includes('holds lock')) throw inner;
+        throw new Error(`Failed to acquire controller lock: ${lockPath}`);
+      }
+    } else {
+      throw err;
+    }
+  }
+  return () => {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    } catch {
+      /* ignore */
+    }
+  };
+}
+
 /**
  * Full Phase 3 loop controller orchestrating:
- * audit/restore -> read config -> runVerifyCommands -> load/dedup/verify/track findings ->
- * evaluateRound -> write-role dispatch -> auditWriteRoleRound -> state persistence.
+ * lock -> strict config -> strict state load/mode check -> audit/restore ->
+ * execute check -> parseCheckOutput -> runVerifyCommands -> evaluateRound ->
+ * write-role dispatch -> auditWriteRoleRound -> state persistence.
  */
 export async function runDispatchLoopController(opts: ControllerOptions): Promise<ControllerResult> {
-  const cfg = readDispatchLoopConfig(opts.repoRoot);
+  const cfgRes = strictReadDispatchLoopConfig(opts.repoRoot);
   const stateFilePath = path.join(opts.phaseDir, 'DISPATCH-STATE.json');
-  const snapshotDir = path.join(opts.repoRoot, '.planning', '.dispatch-snapshots');
+  const snapshotDir = path.join(
+    opts.repoRoot,
+    '.planning',
+    '.dispatch-snapshots',
+    `${path.basename(opts.phaseDir)}-${opts.mode}`,
+  );
+
+  if (!cfgRes.ok) {
+    const fallback = createInitialLoopState(opts.mode, { autoMode: opts.autoMode ?? false });
+    return { ok: false, state: fallback, verifySkipped: false, error: cfgRes.error };
+  }
+  const cfg = cfgRes.config;
+
+  if (!cfg.enabled && opts.force !== true) {
+    const initial = createInitialLoopState(opts.mode, {
+      maxRounds: cfg.maxRounds,
+      zeroWarning: cfg.zeroWarning,
+      maxTotalRetries: cfg.maxTotalRetries,
+      autoMode: opts.autoMode ?? false,
+    });
+    return {
+      ok: false,
+      state: initial,
+      verifySkipped: false,
+      error: 'workflow.dispatch_loop.enabled is false (pass --force / force: true to override)',
+    };
+  }
 
   if (cfg.verifyCommands.length === 0 && !cfg.allowEmptyVerify) {
     const initial = createInitialLoopState(opts.mode, {
@@ -764,159 +1017,255 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
     };
   }
 
-  let state =
-    loadDispatchState(stateFilePath) ??
-    createInitialLoopState(opts.mode, {
-      maxRounds: cfg.maxRounds,
-      zeroWarning: cfg.zeroWarning,
-      maxTotalRetries: cfg.maxTotalRetries,
-      autoMode: opts.autoMode ?? false,
-    });
-
-  if (state.state === 'IDLE') {
-    state = startLoop(state);
-    saveDispatchState(stateFilePath, state);
+  let releaseLock: () => void;
+  try {
+    releaseLock = acquireControllerLock(opts.phaseDir);
+  } catch (err) {
+    const fallback = createInitialLoopState(opts.mode, { autoMode: opts.autoMode ?? false });
+    return {
+      ok: false,
+      state: fallback,
+      verifySkipped: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
-  const probe = opts.hasBinaryOverride ? { available: true, readOnlyAgentSupported: false } : probeOpenCodeReadOnly();
-  let expectedDirtyFiles: string[] = [...(state.expectedDirtyFiles ?? [])];
-  let verifySkipped = state.verifySkipped === true;
-
-  while (
-    state.state === 'CHECKING' ||
-    state.state === 'REVISING' ||
-    state.state === 'FAILED'
-  ) {
-    if (state.state === 'FAILED') {
-      if (state.failedStep === 'REVISING' && fs.existsSync(path.join(snapshotDir, 'manifest.json'))) {
-        restoreFromSnapshotDir(opts.repoRoot, snapshotDir);
-      }
-      state = retryFailedStep(state, state.failedStep ?? 'CHECKING');
-      saveDispatchState(stateFilePath, state);
-      if (state.state === 'ESCALATED') break;
+  try {
+    const loaded = loadDispatchStateStrict(stateFilePath);
+    if (loaded.status === 'corrupt') {
+      const fallback = createInitialLoopState(opts.mode, { autoMode: opts.autoMode ?? false });
+      return { ok: false, state: fallback, verifySkipped: false, error: loaded.error };
     }
 
-    if (state.state === 'CHECKING') {
-      const checkRole: DispatchRole = opts.mode === 'plan-check' ? 'check' : 'code-review';
-      const checkOutcome = await executeDispatchRole({
-        repoRoot: opts.repoRoot,
-        phaseDir: opts.phaseDir,
-        stateFilePath,
-        role: checkRole,
-        config: cfg,
-        openFindings: state.activeFindings,
-        expectedDirtyFiles,
-        readOnlyAgentSupported: probe.readOnlyAgentSupported,
-        ...(opts.asyncSpawn ? { asyncSpawn: opts.asyncSpawn } : {}),
-        ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
-        ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
-      });
-
-      state = recordCheckOutcome(state, checkOutcome.dispatchStatus);
-      saveDispatchState(stateFilePath, state);
-      if (state.state === 'FAILED' || state.state === 'ESCALATED') continue;
-
-      const verifyRes = runVerifyCommands(opts.repoRoot, cfg.verifyCommands, {
-        timeoutMs: cfg.verifyTimeoutMs,
-        allowEmpty: cfg.allowEmptyVerify,
-      });
-      if (verifyRes.skipped) verifySkipped = true;
-
-      const parsedRaw =
-        opts.mode === 'plan-check'
-          ? parsePlanIssuesToFindings(checkOutcome.rawOutput)
-          : parseCurrentReviewFindings(checkOutcome.rawOutput);
-
-      let combined: NormalizedFinding[] = parsedRaw;
-      if (opts.mode === 'code-review') {
-        const hist = loadOpenFindingsWithHistory(opts.phaseDir, { includeCurrentReview: false });
-        if (hist.ok) {
-          combined = deduplicateCrossFormatFindings(parsedRaw, hist.findings);
-        }
-      }
-
-      const verified = combined.map((f) =>
-        verifyFindingEvidence(
-          f,
-          opts.mode === 'code-review' ? { repoRoot: opts.repoRoot } : { phaseDir: opts.phaseDir },
-        ),
-      );
-      const withVerify = [...verified, ...verifyRes.findings];
-
-      let openConflicts = 0;
-      try {
-        const reviewsPath = path.join(opts.phaseDir, 'REVIEWS.md');
-        if (fs.existsSync(reviewsPath)) {
-          openConflicts = countOpenConflictsInSlot(fs.readFileSync(reviewsPath, 'utf8'));
-        }
-      } catch {
-        openConflicts = 0;
-      }
-
-      state = {
-        ...evaluateRound(state, withVerify, {
-          openConflictsInSlot: openConflicts,
-          ...(opts.mode === 'code-review' ? { fixerDiffFiles: expectedDirtyFiles } : { planDiffFiles: expectedDirtyFiles }),
-        }),
-        verifySkipped,
-        expectedDirtyFiles,
-      };
-      saveDispatchState(stateFilePath, state);
-      continue;
-    }
-
-    if (state.state === 'REVISING') {
-      const writeRole: DispatchRole = opts.mode === 'plan-check' ? 'revise' : 'code-fixer';
-      const writeOutcome = await executeDispatchRole({
-        repoRoot: opts.repoRoot,
-        phaseDir: opts.phaseDir,
-        stateFilePath,
-        role: writeRole,
-        config: cfg,
-        openFindings: state.activeFindings,
-        expectedDirtyFiles,
-        ...(opts.asyncSpawn ? { asyncSpawn: opts.asyncSpawn } : {}),
-        ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
-        ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
-      });
-
-      if (writeOutcome.guardViolation) {
-        state = recordAuditViolation(state, [writeOutcome.guardViolation]);
-        saveDispatchState(stateFilePath, state);
-        break;
-      }
-
-      const conflict = parseRevisionConflictFromOutput(writeOutcome.rawOutput);
-      if (conflict) {
-        const reviewsPath = path.join(opts.phaseDir, 'REVIEWS.md');
-        const existing = fs.existsSync(reviewsPath) ? fs.readFileSync(reviewsPath, 'utf8') : '';
-        fs.writeFileSync(reviewsPath, upsertConflictSlot(existing, conflict), 'utf8');
-        state = recordRevisionOutcome(state, { kind: 'conflict', conflict });
-        saveDispatchState(stateFilePath, state);
-        break;
-      }
-
-      if (writeOutcome.dispatchStatus.kind === 'dispatch_failed') {
-        state = recordRevisionOutcome(state, {
-          kind: 'failed',
-          status: writeOutcome.dispatchStatus,
-        });
-      } else {
-        expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...writeOutcome.touchedFiles])];
-        state = {
-          ...recordRevisionOutcome(state, { kind: 'revised' }),
-          expectedDirtyFiles,
+    let state: DispatchLoopState;
+    if (loaded.status === 'ok') {
+      state = loaded.state;
+      if (
+        state.mode !== opts.mode ||
+        state.zeroWarning !== cfg.zeroWarning ||
+        state.maxRounds !== cfg.maxRounds
+      ) {
+        const escalated: DispatchLoopState = {
+          ...state,
+          state: 'ESCALATED',
+          escalationReason: `Config/mode mismatch with persisted DISPATCH-STATE.json (state=${state.mode}/${state.zeroWarning}/${state.maxRounds} vs current=${opts.mode}/${cfg.zeroWarning}/${cfg.maxRounds})`,
+        };
+        saveDispatchState(stateFilePath, escalated);
+        return {
+          ok: false,
+          state: escalated,
+          verifySkipped: escalated.verify_skipped === true || escalated.verifySkipped === true,
+          error: escalated.escalationReason ?? undefined,
         };
       }
+      if (opts.autoMode && !state.autoMode) {
+        state = { ...state, autoMode: true };
+        saveDispatchState(stateFilePath, state);
+      }
+    } else {
+      state = createInitialLoopState(opts.mode, {
+        maxRounds: cfg.maxRounds,
+        zeroWarning: cfg.zeroWarning,
+        maxTotalRetries: cfg.maxTotalRetries,
+        autoMode: opts.autoMode ?? false,
+      });
+    }
+
+    if (state.state === 'IDLE') {
+      state = startLoop(state);
       saveDispatchState(stateFilePath, state);
     }
-  }
 
-  return {
-    ok: state.state === 'CONVERGED' || state.state === 'ESCALATED_PROCEEDED',
-    state,
-    verifySkipped,
-  };
+    const probe = opts.hasBinaryOverride ? { available: true, readOnlyAgentSupported: false } : probeOpenCodeReadOnly();
+    let expectedDirtyFiles: string[] = [...(state.expectedDirtyFiles ?? [])];
+    let verifySkipped = state.verify_skipped === true || state.verifySkipped === true;
+
+    while (
+      state.state === 'CHECKING' ||
+      state.state === 'REVISING' ||
+      state.state === 'FAILED'
+    ) {
+      if (state.state === 'FAILED') {
+        if (state.failedStep === 'REVISING' && fs.existsSync(path.join(snapshotDir, 'manifest.json'))) {
+          const restored = restoreFromSnapshotDir(opts.repoRoot, snapshotDir);
+          if (!restored.ok) {
+            state = {
+              ...state,
+              state: 'ESCALATED',
+              escalationReason: 'Snapshot restore failed before write-role retry (fail-closed)',
+            };
+            saveDispatchState(stateFilePath, state);
+            break;
+          }
+        }
+        state = retryFailedStep(state, state.failedStep ?? 'CHECKING');
+        saveDispatchState(stateFilePath, state);
+        if (state.state === 'ESCALATED') break;
+      }
+
+      if (state.state === 'CHECKING') {
+        const checkRole: DispatchRole = opts.mode === 'plan-check' ? 'check' : 'code-review';
+        const checkOutcome = await executeDispatchRole({
+          repoRoot: opts.repoRoot,
+          phaseDir: opts.phaseDir,
+          stateFilePath,
+          role: checkRole,
+          config: cfg,
+          openFindings: state.activeFindings,
+          expectedDirtyFiles,
+          readOnlyAgentSupported: probe.readOnlyAgentSupported,
+          snapshotDir,
+          ...(opts.asyncSpawn ? { asyncSpawn: opts.asyncSpawn } : {}),
+          ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
+          ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
+        });
+
+        let effectiveStatus = checkOutcome.dispatchStatus;
+        let parsedFindings: NormalizedFinding[] = [];
+        if (effectiveStatus.kind === 'ok') {
+          const parsedCheck = parseCheckOutput(opts.mode, checkOutcome.rawOutput);
+          if (!parsedCheck.ok) {
+            effectiveStatus = {
+              kind: 'dispatch_failed',
+              slug: 'opencode',
+              reason: parsedCheck.reason,
+              detail: parsedCheck.detail,
+            };
+          } else {
+            parsedFindings = parsedCheck.findings;
+          }
+        }
+
+        state = recordCheckOutcome(state, effectiveStatus);
+        saveDispatchState(stateFilePath, state);
+        if (state.state === 'FAILED' || state.state === 'ESCALATED') continue;
+
+        const beforeVerifyDirty = new Set(listGitDirtyRelPaths(opts.repoRoot));
+        const verifyRes = runVerifyCommands(opts.repoRoot, cfg.verifyCommands, {
+          timeoutMs: cfg.verifyTimeoutMs,
+          allowEmpty: cfg.allowEmptyVerify,
+        });
+        if (verifyRes.skipped) {
+          verifySkipped = true;
+          state = { ...state, verifySkipped: true, verify_skipped: true };
+          saveDispatchState(stateFilePath, state);
+        }
+        const afterVerifyDirty = listGitDirtyRelPaths(opts.repoRoot);
+        const verifyCreatedDirty = afterVerifyDirty.filter((f) => !beforeVerifyDirty.has(f));
+        if (verifyCreatedDirty.length > 0) {
+          expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...verifyCreatedDirty])];
+        }
+
+        let combined: NormalizedFinding[] = parsedFindings;
+        if (opts.mode === 'code-review') {
+          const hist = loadOpenFindingsWithHistory(opts.phaseDir, { includeCurrentReview: false });
+          if (!hist.ok) {
+            state = {
+              ...state,
+              state: 'ESCALATED',
+              escalationReason: `Review history ledger load failed: ${hist.error}`,
+            };
+            saveDispatchState(stateFilePath, state);
+            break;
+          }
+          combined = deduplicateCrossFormatFindings(parsedFindings, hist.findings);
+        }
+
+        const verified = combined.map((f) =>
+          verifyFindingEvidence(
+            f,
+            opts.mode === 'code-review' ? { repoRoot: opts.repoRoot } : { phaseDir: opts.phaseDir },
+          ),
+        );
+        const withVerify = [...verified, ...verifyRes.findings];
+
+        let openConflicts = 0;
+        const reviewsPath = path.join(opts.phaseDir, 'REVIEWS.md');
+        if (fs.existsSync(reviewsPath)) {
+          try {
+            openConflicts = countOpenConflictsInSlot(fs.readFileSync(reviewsPath, 'utf8'));
+          } catch (err) {
+            state = {
+              ...state,
+              state: 'ESCALATED',
+              escalationReason: `Failed to read REVIEWS.md conflict slot: ${err instanceof Error ? err.message : String(err)}`,
+            };
+            saveDispatchState(stateFilePath, state);
+            break;
+          }
+        }
+
+        state = {
+          ...evaluateRound(state, withVerify, {
+            openConflictsInSlot: openConflicts,
+            ...(opts.mode === 'code-review'
+              ? { fixerDiffFiles: expectedDirtyFiles }
+              : { planDiffFiles: expectedDirtyFiles }),
+          }),
+          verifySkipped,
+          verify_skipped: verifySkipped,
+          expectedDirtyFiles,
+        };
+        saveDispatchState(stateFilePath, state);
+        continue;
+      }
+
+      if (state.state === 'REVISING') {
+        const writeRole: DispatchRole = opts.mode === 'plan-check' ? 'revise' : 'code-fixer';
+        const writeOutcome = await executeDispatchRole({
+          repoRoot: opts.repoRoot,
+          phaseDir: opts.phaseDir,
+          stateFilePath,
+          role: writeRole,
+          config: cfg,
+          openFindings: state.activeFindings,
+          expectedDirtyFiles,
+          snapshotDir,
+          ...(opts.asyncSpawn ? { asyncSpawn: opts.asyncSpawn } : {}),
+          ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
+          ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
+        });
+
+        if (writeOutcome.guardViolation) {
+          state = recordAuditViolation(state, [writeOutcome.guardViolation]);
+          saveDispatchState(stateFilePath, state);
+          break;
+        }
+
+        const conflict = parseRevisionConflictFromOutput(writeOutcome.rawOutput);
+        if (conflict) {
+          const reviewsPath = path.join(opts.phaseDir, 'REVIEWS.md');
+          const existing = fs.existsSync(reviewsPath) ? fs.readFileSync(reviewsPath, 'utf8') : '';
+          fs.writeFileSync(reviewsPath, upsertConflictSlot(existing, conflict), 'utf8');
+          state = recordRevisionOutcome(state, { kind: 'conflict', conflict });
+          saveDispatchState(stateFilePath, state);
+          break;
+        }
+
+        if (writeOutcome.dispatchStatus.kind === 'dispatch_failed') {
+          state = recordRevisionOutcome(state, {
+            kind: 'failed',
+            status: writeOutcome.dispatchStatus,
+          });
+        } else {
+          expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...writeOutcome.touchedFiles])];
+          state = {
+            ...recordRevisionOutcome(state, { kind: 'revised' }),
+            expectedDirtyFiles,
+          };
+        }
+        saveDispatchState(stateFilePath, state);
+      }
+    }
+
+    return {
+      ok: state.state === 'CONVERGED' || state.state === 'ESCALATED_PROCEEDED',
+      state,
+      verifySkipped,
+    };
+  } finally {
+    releaseLock();
+  }
 }
 
 export type { RevisionConflict, WriteRoleGuard, LaneRunResult };
