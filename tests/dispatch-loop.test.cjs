@@ -7,7 +7,7 @@ const { createTempProject, cleanup } = require('./helpers.cjs');
 
 const {
   createInitialLoopState,
-  loadDispatchState,
+  loadDispatchStateStrict,
   saveDispatchState,
   startLoop,
   recordCheckOutcome,
@@ -61,17 +61,18 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     assert.equal(st.prevIssueCount, 2);
 
     st = saveDispatchState(statePath, st);
-    const loaded = loadDispatchState(statePath);
-    assert.deepEqual(loaded, st);
+    const loaded = loadDispatchStateStrict(statePath);
+    assert.equal(loaded.status, 'ok');
+    assert.deepEqual(loaded.state, st);
 
     // Rejects tampered/corrupt DISPATCH-STATE.json (W6)
     const fs = require('node:fs');
     fs.writeFileSync(statePath, JSON.stringify({ ...st, state: 'BOGUS_STATE' }));
-    assert.equal(loadDispatchState(statePath), null);
+    assert.equal(loadDispatchStateStrict(statePath).status, 'corrupt');
     fs.writeFileSync(statePath, JSON.stringify({ ...st, maxRounds: 0 }));
-    assert.equal(loadDispatchState(statePath), null);
+    assert.equal(loadDispatchStateStrict(statePath).status, 'corrupt');
     fs.writeFileSync(statePath, JSON.stringify({ ...st, retryCount: -1 }));
-    assert.equal(loadDispatchState(statePath), null);
+    assert.equal(loadDispatchStateStrict(statePath).status, 'corrupt');
   });
 
   test('LOOP-03: zeroWarning enforces preDowngrade counts, stall detection, and cap escalation', () => {
@@ -338,14 +339,10 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     const nodeFs = require('node:fs');
     const statePath = path.join(tmpDir, 'bad-failedstep-state.json');
     nodeFs.writeFileSync(statePath, JSON.stringify({ ...pl, failedStep: 'BOGUS' }));
-    assert.equal(loadDispatchState(statePath), null);
+    assert.equal(loadDispatchStateStrict(statePath).status, 'corrupt');
   });
 
-  test('Phase 3 B4/W6/W7: strict state validation, retryCount reset, CAS seq, and zero_warning backlog gate', () => {
-    const {
-      loadDispatchStateStrict,
-      saveDispatchState,
-    } = require('../gsd-core/bin/lib/dispatch-loop.cjs');
+  test('Phase 3 B4/W3/W6/W7: strict state validation, corrupt save refusal, retryCount reset, CAS seq, and out-of-scope backlog routing', () => {
     const nodeFs = require('node:fs');
 
     const missing = loadDispatchStateStrict(path.join(tmpDir, 'does-not-exist.json'));
@@ -354,6 +351,10 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
     const badPath = path.join(tmpDir, 'corrupt.json');
     nodeFs.writeFileSync(badPath, '{not json');
     assert.equal(loadDispatchStateStrict(badPath).status, 'corrupt');
+
+    // W3: saveDispatchState refuses to overwrite corrupt state
+    let initSt = createInitialLoopState('code-review', { zeroWarning: true });
+    assert.throws(() => saveDispatchState(badPath, initSt), /Refusing to overwrite corrupt state/);
 
     // retryCount resets to 0 on round advance
     let st = createInitialLoopState('code-review', { zeroWarning: true, maxTotalRetries: 2 });

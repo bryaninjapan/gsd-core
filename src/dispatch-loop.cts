@@ -143,6 +143,9 @@ function isFindingShape(v: unknown): boolean {
   const f = v as Record<string, unknown>;
   return (
     typeof f.id === 'string' &&
+    typeof f.dimension === 'string' &&
+    f.dimension.trim().length > 0 &&
+    (f.sourceKind === 'plan' || f.sourceKind === 'code') &&
     (f.severity === 'critical' || f.severity === 'warning' || f.severity === 'info')
   );
 }
@@ -188,6 +191,15 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
     parsed.recurrenceMap === null ||
     Array.isArray(parsed.recurrenceMap) ||
     !Array.isArray(parsed.openFindingIds) ||
+    !parsed.openFindingIds.every((id) => typeof id === 'string') ||
+    (parsed.prevIssueCount !== null && (!Number.isInteger(parsed.prevIssueCount) || parsed.prevIssueCount < 0)) ||
+    !Object.values(parsed.recurrenceMap).every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 1) ||
+    (parsed.pendingConflict !== null &&
+      (typeof parsed.pendingConflict !== 'object' ||
+        typeof parsed.pendingConflict.dimension !== 'string' ||
+        typeof parsed.pendingConflict.target !== 'string' ||
+        typeof parsed.pendingConflict.requiredProperty !== 'string')) ||
+    (parsed.stateSeq !== undefined && (!Number.isInteger(parsed.stateSeq) || parsed.stateSeq < 1)) ||
     !Array.isArray(parsed.round1Findings) ||
     !parsed.round1Findings.every(isFindingShape) ||
     !Array.isArray(parsed.activeFindings) ||
@@ -197,6 +209,9 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
     !Array.isArray(parsed.arbitrationHistory) ||
     (parsed.verifySkipped !== undefined && typeof parsed.verifySkipped !== 'boolean') ||
     (parsed.verify_skipped !== undefined && typeof parsed.verify_skipped !== 'boolean') ||
+    (parsed.verifySkipped !== undefined &&
+      parsed.verify_skipped !== undefined &&
+      parsed.verifySkipped !== parsed.verify_skipped) ||
     (parsed.expectedDirtyFiles !== undefined &&
       (!Array.isArray(parsed.expectedDirtyFiles) ||
         !parsed.expectedDirtyFiles.every((p) => typeof p === 'string')))
@@ -206,31 +221,41 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
   return { status: 'ok', state: parsed };
 }
 
-export function loadDispatchState(stateFilePath: string): DispatchLoopState | null {
-  const res = loadDispatchStateStrict(stateFilePath);
-  return res.status === 'ok' ? res.state : null;
-}
-
 const LOCK_STALE_MS = 30_000;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
 
 export function saveDispatchState(stateFilePath: string, state: DispatchLoopState): DispatchLoopState {
   const dir = path.dirname(stateFilePath);
   fs.mkdirSync(dir, { recursive: true });
   const lockPath = `${stateFilePath}.lock`;
+  const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
   let lockFd: number | null = null;
   const deadline = Date.now() + 2000;
   while (lockFd === null) {
     try {
       lockFd = fs.openSync(lockPath, 'wx');
-      fs.writeSync(lockFd, `${process.pid}:${Date.now()}\n`);
+      fs.writeSync(lockFd, `${lockToken}\n`);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'EEXIST') {
         try {
           const st = fs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-            fs.unlinkSync(lockPath);
-            continue;
+          const ownerRaw = fs.readFileSync(lockPath, 'utf8').trim();
+          const ownerPid = Number(ownerRaw.split(':')[0]);
+          if (Date.now() - st.mtimeMs > LOCK_STALE_MS && !isPidAlive(ownerPid)) {
+            if (fs.readFileSync(lockPath, 'utf8').trim() === ownerRaw) {
+              fs.unlinkSync(lockPath);
+              continue;
+            }
           }
         } catch {
           /* lock removed concurrently */
@@ -246,29 +271,40 @@ export function saveDispatchState(stateFilePath: string, state: DispatchLoopStat
       throw err;
     }
   }
-  // Monotonic CAS check against on-disk stateSeq if present
-  const existing = loadDispatchStateStrict(stateFilePath);
-  if (
-    existing.status === 'ok' &&
-    typeof existing.state.stateSeq === 'number' &&
-    typeof state.stateSeq === 'number' &&
-    state.stateSeq < existing.state.stateSeq
-  ) {
+  const releaseLock = (): void => {
     try {
-      fs.closeSync(lockFd);
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      if (lockFd !== null) fs.closeSync(lockFd);
     } catch {
       /* ignore */
     }
-    throw new Error(
-      `Concurrent state modification detected (expected stateSeq >= ${existing.state.stateSeq}, got ${state.stateSeq})`,
-    );
+    try {
+      if (fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8').trim() === lockToken) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // Fail closed on corrupt existing state and enforce monotonic CAS unconditionally.
+  const existing = loadDispatchStateStrict(stateFilePath);
+  if (existing.status === 'corrupt') {
+    releaseLock();
+    throw new Error(`Refusing to overwrite corrupt state: ${existing.error}`);
+  }
+  if (existing.status === 'ok') {
+    const diskSeq = existing.state.stateSeq ?? 0;
+    const callerSeq = state.stateSeq ?? 0;
+    if (callerSeq < diskSeq) {
+      releaseLock();
+      throw new Error(
+        `Concurrent state modification detected (expected stateSeq >= ${diskSeq}, got ${callerSeq})`,
+      );
+    }
   }
   const nextState: DispatchLoopState = {
     ...state,
-    stateSeq: (existing.status === 'ok' && typeof existing.state.stateSeq === 'number'
-      ? existing.state.stateSeq
-      : state.stateSeq ?? 0) + 1,
+    stateSeq: (existing.status === 'ok' ? (existing.state.stateSeq ?? 0) : (state.stateSeq ?? 0)) + 1,
   };
   const tmpPath = `${stateFilePath}.tmp.${process.pid}.${Date.now()}`;
   try {
@@ -283,16 +319,7 @@ export function saveDispatchState(stateFilePath: string, state: DispatchLoopStat
     }
     throw err;
   } finally {
-    try {
-      fs.closeSync(lockFd);
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
-    } catch {
-      /* ignore */
-    }
+    releaseLock();
   }
 }
 
@@ -532,11 +559,7 @@ export function evaluateRound(
   const counts = aggregateSeverityCounts(inScope);
   const openIds = inScope.map((f) => f.id);
   const nextRound1 = state.iteration <= 1 ? tracked : state.round1Findings;
-  const seenBacklogIds = new Set(state.backlogFindings.map((b) => b.id));
-  const allBacklog = [
-    ...state.backlogFindings,
-    ...backlog.filter((b) => !seenBacklogIds.has(b.id)),
-  ];
+  const allBacklog = deduplicateCrossFormatFindings([...state.backlogFindings, ...backlog], []);
 
   if (allCounts.driftCount > 0) {
     return {

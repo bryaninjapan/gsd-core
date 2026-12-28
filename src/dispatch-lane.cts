@@ -100,16 +100,32 @@ export interface DispatchLoopRuntimeConfig {
   readonly model?: string;
 }
 
+const ALLOWED_DISPATCH_LOOP_KEYS = new Set([
+  'enabled',
+  'zero_warning',
+  'allow_empty_verify',
+  'max_rounds',
+  'max_fixer_files',
+  'max_total_retries',
+  'verify_commands',
+  'verify_timeout_ms',
+  'idle_timeout_ms',
+]);
+
 function readNumStrict(
   obj: Record<string, unknown>,
   key: string,
   fallback: number,
   min: number,
+  max?: number,
 ): { ok: true; value: number } | { ok: false; error: string } {
   const val = obj[key];
   if (val === undefined) return { ok: true, value: fallback };
-  if (typeof val !== 'number' || !Number.isFinite(val) || val < min) {
-    return { ok: false, error: `Invalid config workflow.dispatch_loop.${key}: expected number >= ${min}` };
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < min || (max !== undefined && val > max)) {
+    return {
+      ok: false,
+      error: `Invalid config workflow.dispatch_loop.${key}: expected integer >= ${min}${max !== undefined ? ` and <= ${max}` : ''}`,
+    };
   }
   return { ok: true, value: val };
 }
@@ -149,6 +165,11 @@ export function strictReadDispatchLoopConfig(
     return { ok: false, error: 'Invalid config workflow.dispatch_loop: expected object' };
   }
   const dl = (dlSource && typeof dlSource === 'object' ? dlSource : {}) as Record<string, unknown>;
+  for (const key of Object.keys(dl)) {
+    if (!ALLOWED_DISPATCH_LOOP_KEYS.has(key)) {
+      return { ok: false, error: `Unknown config key workflow.dispatch_loop.${key}` };
+    }
+  }
 
   const enabled = readBoolStrict(dl, 'enabled', false);
   if (!enabled.ok) return enabled;
@@ -156,11 +177,11 @@ export function strictReadDispatchLoopConfig(
   if (!zeroWarning.ok) return zeroWarning;
   const allowEmptyVerify = readBoolStrict(dl, 'allow_empty_verify', false);
   if (!allowEmptyVerify.ok) return allowEmptyVerify;
-  const maxRounds = readNumStrict(dl, 'max_rounds', 3, 1);
+  const maxRounds = readNumStrict(dl, 'max_rounds', 3, 1, 20);
   if (!maxRounds.ok) return maxRounds;
-  const maxFixerFiles = readNumStrict(dl, 'max_fixer_files', 5, 1);
+  const maxFixerFiles = readNumStrict(dl, 'max_fixer_files', 5, 1, 100);
   if (!maxFixerFiles.ok) return maxFixerFiles;
-  const maxTotalRetries = readNumStrict(dl, 'max_total_retries', 2, 0);
+  const maxTotalRetries = readNumStrict(dl, 'max_total_retries', 2, 0, 10);
   if (!maxTotalRetries.ok) return maxTotalRetries;
   const verifyTimeoutMs = readNumStrict(dl, 'verify_timeout_ms', 120_000, 100);
   if (!verifyTimeoutMs.ok) return verifyTimeoutMs;
@@ -181,10 +202,20 @@ export function strictReadDispatchLoopConfig(
     review.timeouts && typeof review.timeouts === 'object' ? review.timeouts : {}
   ) as Record<string, unknown>;
   const models = (review.models && typeof review.models === 'object' ? review.models : {}) as Record<string, unknown>;
+  if (
+    timeouts.opencode !== undefined &&
+    (typeof timeouts.opencode !== 'number' || !Number.isFinite(timeouts.opencode) || timeouts.opencode < 100)
+  ) {
+    return { ok: false, error: 'Invalid config review.timeouts.opencode: expected number >= 100' };
+  }
+  if (
+    models.opencode !== undefined &&
+    (typeof models.opencode !== 'string' || models.opencode.trim().length === 0)
+  ) {
+    return { ok: false, error: 'Invalid config review.models.opencode: expected non-empty string' };
+  }
   const totalTimeoutMs =
-    typeof timeouts.opencode === 'number' && Number.isFinite(timeouts.opencode) && timeouts.opencode >= 100
-      ? timeouts.opencode
-      : DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS;
+    typeof timeouts.opencode === 'number' ? timeouts.opencode : DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS;
 
   return {
     ok: true,
@@ -215,7 +246,18 @@ export function readDispatchLoopConfig(repoRoot: string): DispatchLoopRuntimeCon
 
 /** Probe installed `opencode` binary and `--agent plan` read-only capability. */
 export function probeOpenCodeReadOnly(binary = 'opencode'): OpenCodeReadOnlyProbe {
-  const ver = spawnSync(binary, ['--version'], {
+  let spawnBin = binary;
+  let prefixArgs: string[] = [];
+  if (process.platform === 'win32' && binary !== process.execPath) {
+    const resolved = resolveExecutableBinary(binary) ?? binary;
+    if (/\.(?:cmd|bat)$/i.test(resolved)) {
+      spawnBin = process.env.ComSpec || 'cmd.exe';
+      prefixArgs = ['/d', '/s', '/c', resolved];
+    } else {
+      spawnBin = resolved;
+    }
+  }
+  const ver = spawnSync(spawnBin, [...prefixArgs, '--version'], {
     encoding: 'utf8',
     timeout: PROBE_TIMEOUT_MS,
     maxBuffer: 256 * 1024,
@@ -227,7 +269,7 @@ export function probeOpenCodeReadOnly(binary = 'opencode'): OpenCodeReadOnlyProb
       detail: ver.error ? ver.error.message : `exit ${ver.status ?? 'unknown'}`,
     };
   }
-  const runHelp = spawnSync(binary, ['run', '--help'], {
+  const runHelp = spawnSync(spawnBin, [...prefixArgs, 'run', '--help'], {
     encoding: 'utf8',
     timeout: PROBE_TIMEOUT_MS,
     maxBuffer: 256 * 1024,
@@ -438,21 +480,41 @@ export function assembleRolePrompt(opts: {
   }
   const agentPrompt = fs.readFileSync(agentPath, 'utf8');
   const revLoopRef = fs.readFileSync(revLoopPath, 'utf8');
+  if (agentPrompt.trim().length === 0) {
+    throw new Error(`Empty agent specification at ${agentPath}`);
+  }
+  if (revLoopRef.trim().length === 0) {
+    throw new Error(`Empty revision-loop reference at ${revLoopPath}`);
+  }
 
   const findingsBlock = opts.openFindings
     .map((f) => `- [${f.severity}] ${f.id}: ${f.description}${f.evidenceFile ? ` (${f.evidenceFile}:${f.evidenceLine ?? 1})` : ''}`)
     .join('\n');
 
+  const roundFiles =
+    opts.allowedPaths && opts.allowedPaths.length > 0
+      ? opts.allowedPaths
+      : opts.role === 'check'
+        ? collectPhasePlanFiles(opts.repoRoot, opts.phaseDir)
+        : [
+            ...new Set(
+              opts.openFindings
+                .map((f) => f.evidenceFile)
+                .filter((p): p is string => typeof p === 'string' && p.trim().length > 0),
+            ),
+          ];
+
   const outputContract =
     opts.role === 'check'
-      ? '## Required Output Format\nEmit either structured `## Issues` YAML items (`severity: BLOCKER|WARNING|INFO`, `plan`, `task`, `required_property`, `description`) or explicit `## Result\\nPASSED`.'
+      ? '## Required Output Format\nEmit either structured `## Issues` YAML items (`severity: BLOCKER|WARNING|INFO`, `plan`, `task`, `required_property`, `description`) or explicit:\n```\n## Result\nPASSED\n```'
       : opts.role === 'code-review'
-        ? '## Required Output Format\nEmit either `### CR|BL|WR|IN-NN: <title>` findings with `file:line` citations or explicit `## Summary\\nNo issues found.`.'
+        ? '## Required Output Format\nEmit either `### CR|BL|WR|IN-NN: <title>` findings with `file:line` citations or explicit:\n```\n## Summary\nNo issues found.\n```'
         : '';
 
   const parts = [
     `# Dispatch Role: ${opts.role}`,
     `Phase directory: ${opts.phaseDir}`,
+    roundFiles.length > 0 ? `Files in scope: ${roundFiles.join(', ')}` : '',
     opts.allowedPaths && opts.allowedPaths.length > 0
       ? `Allowed paths: ${opts.allowedPaths.join(', ')}`
       : 'Allowed paths: NONE (read-only role)',
@@ -500,11 +562,24 @@ export function resolveDispatchIsolationOrAbort(
     };
   }
   try {
-    const parsed = JSON.parse((res.stdout ?? '').trim()) as { isolation?: string };
+    const parsed = JSON.parse((res.stdout ?? '').trim()) as { isolation?: string; isWorktree?: boolean };
     const mode = parsed.isolation;
-    if (mode === 'none' || mode === 'harness-worktree' || mode === 'orchestrator-worktree') {
-      // External dispatch-lane runs sequentially (1 worker at a time) under prepareWriteRoleGuard + auditWriteRoleRound
+    if (mode === 'none') {
       return { ok: true, mode };
+    }
+    if (mode === 'harness-worktree' || mode === 'orchestrator-worktree') {
+      const dotGit = path.join(repoRoot, '.git');
+      const isLinkedWorktree =
+        parsed.isWorktree === true ||
+        (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile());
+      if (isLinkedWorktree) {
+        return { ok: true, mode };
+      }
+      return {
+        ok: false,
+        mode: 'unknown',
+        reason: `Isolation "${mode}" requires running inside an isolated worktree (current repoRoot is not a linked worktree)`,
+      };
     }
     return { ok: false, mode: 'unknown', reason: `Unsupported or unknown dispatch-isolation: ${String(mode)}` };
   } catch (err) {
@@ -553,6 +628,7 @@ export interface ExecuteRoleOptions {
   readonly phaseDir: string;
   readonly stateFilePath: string;
   readonly role: DispatchRole;
+  readonly force?: boolean;
   readonly config: DispatchLoopRuntimeConfig;
   readonly openFindings: readonly NormalizedFinding[];
   readonly expectedDirtyFiles?: readonly string[];
@@ -576,6 +652,31 @@ export interface ExecuteRoleOutcome {
  * `dispatch-isolation` + pre/post `prepareWriteRoleGuard` / `auditWriteRoleRound`.
  */
 export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<ExecuteRoleOutcome> {
+  if (!opts.config.enabled && opts.force !== true) {
+    return {
+      dispatchStatus: {
+        kind: 'dispatch_failed',
+        slug: 'opencode',
+        reason: 'unavailable',
+        detail: 'workflow.dispatch_loop.enabled is false (pass force: true to override)',
+      },
+      rawOutput: '',
+      touchedFiles: [],
+    };
+  }
+  const isReadOnlyRole = opts.role === 'check' || opts.role === 'code-review';
+  if (isReadOnlyRole && !opts.readOnlyAgentSupported) {
+    return {
+      dispatchStatus: {
+        kind: 'dispatch_failed',
+        slug: 'opencode',
+        reason: 'unavailable',
+        detail: 'Read-only --agent plan is not confirmed on opencode (fail-closed; refusing --auto fallback)',
+      },
+      rawOutput: '',
+      touchedFiles: [],
+    };
+  }
   const iso = resolveDispatchIsolationOrAbort(opts.repoRoot, opts.isolationOverride);
   if (!iso.ok) {
     return {
@@ -809,6 +910,7 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
 
   const audit = auditWriteRoleRound(guardPrep.guard);
   if (!audit.ok) {
+    const revertedOk = audit.reverted || revertWriteRoleGuard(guardPrep.guard);
     return {
       dispatchStatus: {
         kind: 'dispatch_failed',
@@ -818,7 +920,7 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
       },
       rawOutput: extractedOutput,
       touchedFiles: audit.touchedFiles,
-      guardViolation: audit.violations.join('; '),
+      guardViolation: `${audit.violations.join('; ')}${revertedOk ? '' : ' (revert failed)'}`,
     };
   }
 
@@ -904,7 +1006,9 @@ function parseRevisionConflictFromOutput(rawOutput: string): RevisionConflict | 
   };
 }
 
-function listGitDirtyRelPaths(repoRoot: string): string[] {
+function listGitDirtyRelPaths(
+  repoRoot: string,
+): { readonly ok: true; readonly files: string[] } | { readonly ok: false; readonly error: string } {
   const res = spawnSync('git', ['status', '--porcelain', '-z', '-uall'], {
     cwd: repoRoot,
     env: readOnlyGitEnv(),
@@ -912,7 +1016,12 @@ function listGitDirtyRelPaths(repoRoot: string): string[] {
     timeout: PROBE_TIMEOUT_MS,
     maxBuffer: MAX_CAPTURE_BYTES,
   });
-  if ((res.status ?? 1) !== 0) return [];
+  if (res.error || (res.status ?? 1) !== 0) {
+    return {
+      ok: false,
+      error: `git status failed: ${res.error ? res.error.message : (res.stderr ?? '').trim() || `exit ${res.status ?? 'unknown'}`}`,
+    };
+  }
   const out: string[] = [];
   const tokens = (res.stdout ?? '').split('\0');
   for (let i = 0; i < tokens.length; i += 1) {
@@ -922,25 +1031,41 @@ function listGitDirtyRelPaths(repoRoot: string): string[] {
     out.push(entry.slice(3).replace(/\\/g, '/'));
     if (code[0] === 'R' || code[0] === 'C') i += 1;
   }
-  return out;
+  return { ok: true, files: out };
 }
 
-function acquireControllerLock(phaseDir: string): () => void {
+function isControllerPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function acquireControllerLock(phaseDir: string, totalTimeoutMs: number): () => void {
   fs.mkdirSync(phaseDir, { recursive: true });
   const lockPath = path.join(phaseDir, 'DISPATCH-LOOP.lock');
+  const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+  const staleMs = Math.max(60_000, totalTimeoutMs * 2);
   let fd: number;
   try {
     fd = fs.openSync(lockPath, 'wx');
-    fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+    fs.writeSync(fd, `${lockToken}\n`);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'EEXIST') {
       try {
         const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 30_000) {
-          fs.unlinkSync(lockPath);
+        const ownerRaw = fs.readFileSync(lockPath, 'utf8').trim();
+        const ownerPid = Number(ownerRaw.split(':')[0]);
+        if (Date.now() - st.mtimeMs > staleMs && !isControllerPidAlive(ownerPid)) {
+          if (fs.readFileSync(lockPath, 'utf8').trim() === ownerRaw) {
+            fs.unlinkSync(lockPath);
+          }
           fd = fs.openSync(lockPath, 'wx');
-          fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+          fs.writeSync(fd, `${lockToken}\n`);
         } else {
           throw new Error(`Another dispatch-loop controller holds lock: ${lockPath}`);
         }
@@ -952,14 +1077,27 @@ function acquireControllerLock(phaseDir: string): () => void {
       throw err;
     }
   }
+  const heartbeat = setInterval(() => {
+    try {
+      const now = new Date();
+      fs.utimesSync(lockPath, now, now);
+    } catch {
+      /* ignore if released */
+    }
+  }, 10_000);
+  heartbeat.unref();
+
   return () => {
+    clearInterval(heartbeat);
     try {
       fs.closeSync(fd);
     } catch {
       /* ignore */
     }
     try {
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      if (fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8').trim() === lockToken) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
       /* ignore */
     }
@@ -1020,7 +1158,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
 
   let releaseLock: () => void;
   try {
-    releaseLock = acquireControllerLock(opts.phaseDir);
+    releaseLock = acquireControllerLock(opts.phaseDir, cfg.totalTimeoutMs);
   } catch (err) {
     const fallback = createInitialLoopState(opts.mode, { autoMode: opts.autoMode ?? false });
     return {
@@ -1044,12 +1182,14 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
       if (
         state.mode !== opts.mode ||
         state.zeroWarning !== cfg.zeroWarning ||
-        state.maxRounds !== cfg.maxRounds
+        state.maxRounds !== cfg.maxRounds ||
+        state.maxTotalRetries !== cfg.maxTotalRetries ||
+        (opts.autoMode !== undefined && opts.autoMode !== state.autoMode)
       ) {
         const escalated: DispatchLoopState = {
           ...state,
           state: 'ESCALATED',
-          escalationReason: `Config/mode mismatch with persisted DISPATCH-STATE.json (state=${state.mode}/${state.zeroWarning}/${state.maxRounds} vs current=${opts.mode}/${cfg.zeroWarning}/${cfg.maxRounds})`,
+          escalationReason: `Config/mode mismatch with persisted DISPATCH-STATE.json (state=${state.mode}/${state.zeroWarning}/${state.maxRounds}/${state.maxTotalRetries}/${state.autoMode} vs current=${opts.mode}/${cfg.zeroWarning}/${cfg.maxRounds}/${cfg.maxTotalRetries}/${opts.autoMode ?? state.autoMode})`,
         };
         saveDispatchState(stateFilePath, escalated);
         return {
@@ -1058,10 +1198,6 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           verifySkipped: escalated.verify_skipped === true || escalated.verifySkipped === true,
           error: escalated.escalationReason ?? undefined,
         };
-      }
-      if (opts.autoMode && !state.autoMode) {
-        state = { ...state, autoMode: true };
-        saveDispatchState(stateFilePath, state);
       }
     } else {
       state = createInitialLoopState(opts.mode, {
@@ -1074,11 +1210,12 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
 
     if (state.state === 'IDLE') {
       state = startLoop(state);
-      saveDispatchState(stateFilePath, state);
+      state = saveDispatchState(stateFilePath, state);
     }
 
-    const probe = opts.hasBinaryOverride ? { available: true, readOnlyAgentSupported: false } : probeOpenCodeReadOnly();
+    const probe = opts.hasBinaryOverride ? { available: true, readOnlyAgentSupported: true } : probeOpenCodeReadOnly();
     let expectedDirtyFiles: string[] = [...(state.expectedDirtyFiles ?? [])];
+    let fixerOnlyDirtyFiles: string[] = [...(state.expectedDirtyFiles ?? [])];
     let verifySkipped = state.verify_skipped === true || state.verifySkipped === true;
 
     while (
@@ -1100,11 +1237,46 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           }
         }
         state = retryFailedStep(state, state.failedStep ?? 'CHECKING');
-        saveDispatchState(stateFilePath, state);
+        state = saveDispatchState(stateFilePath, state);
         if (state.state === 'ESCALATED') break;
       }
 
       if (state.state === 'CHECKING') {
+        const beforeVerifyRes = listGitDirtyRelPaths(opts.repoRoot);
+        if (!beforeVerifyRes.ok) {
+          state = {
+            ...state,
+            state: 'ESCALATED',
+            escalationReason: `Pre-verify git status probe failed: ${beforeVerifyRes.error}`,
+          };
+          saveDispatchState(stateFilePath, state);
+          break;
+        }
+        const beforeVerifyDirty = new Set(beforeVerifyRes.files);
+        const verifyRes = runVerifyCommands(opts.repoRoot, cfg.verifyCommands, {
+          timeoutMs: cfg.verifyTimeoutMs,
+          allowEmpty: cfg.allowEmptyVerify,
+        });
+        if (verifyRes.skipped) {
+          verifySkipped = true;
+          state = { ...state, verifySkipped: true, verify_skipped: true };
+          state = saveDispatchState(stateFilePath, state);
+        }
+        const afterVerifyRes = listGitDirtyRelPaths(opts.repoRoot);
+        if (!afterVerifyRes.ok) {
+          state = {
+            ...state,
+            state: 'ESCALATED',
+            escalationReason: `Post-verify git status probe failed: ${afterVerifyRes.error}`,
+          };
+          saveDispatchState(stateFilePath, state);
+          break;
+        }
+        const verifyCreatedDirty = afterVerifyRes.files.filter((f) => !beforeVerifyDirty.has(f));
+        if (verifyCreatedDirty.length > 0) {
+          expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...verifyCreatedDirty])];
+        }
+
         const checkRole: DispatchRole = opts.mode === 'plan-check' ? 'check' : 'code-review';
         const checkOutcome = await executeDispatchRole({
           repoRoot: opts.repoRoot,
@@ -1112,6 +1284,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           stateFilePath,
           role: checkRole,
           config: cfg,
+          force: opts.force,
           openFindings: state.activeFindings,
           expectedDirtyFiles,
           readOnlyAgentSupported: probe.readOnlyAgentSupported,
@@ -1120,6 +1293,12 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           ...(opts.isolationOverride ? { isolationOverride: opts.isolationOverride } : {}),
           ...(opts.hasBinaryOverride ? { hasBinaryOverride: opts.hasBinaryOverride } : {}),
         });
+
+        if (checkOutcome.guardViolation) {
+          state = recordAuditViolation(state, [checkOutcome.guardViolation]);
+          saveDispatchState(stateFilePath, state);
+          break;
+        }
 
         let effectiveStatus = checkOutcome.dispatchStatus;
         let parsedFindings: NormalizedFinding[] = [];
@@ -1138,24 +1317,8 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
         }
 
         state = recordCheckOutcome(state, effectiveStatus);
-        saveDispatchState(stateFilePath, state);
+        state = saveDispatchState(stateFilePath, state);
         if (state.state === 'FAILED' || state.state === 'ESCALATED') continue;
-
-        const beforeVerifyDirty = new Set(listGitDirtyRelPaths(opts.repoRoot));
-        const verifyRes = runVerifyCommands(opts.repoRoot, cfg.verifyCommands, {
-          timeoutMs: cfg.verifyTimeoutMs,
-          allowEmpty: cfg.allowEmptyVerify,
-        });
-        if (verifyRes.skipped) {
-          verifySkipped = true;
-          state = { ...state, verifySkipped: true, verify_skipped: true };
-          saveDispatchState(stateFilePath, state);
-        }
-        const afterVerifyDirty = listGitDirtyRelPaths(opts.repoRoot);
-        const verifyCreatedDirty = afterVerifyDirty.filter((f) => !beforeVerifyDirty.has(f));
-        if (verifyCreatedDirty.length > 0) {
-          expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...verifyCreatedDirty])];
-        }
 
         let combined: NormalizedFinding[] = parsedFindings;
         if (opts.mode === 'code-review') {
@@ -1200,14 +1363,14 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           ...evaluateRound(state, withVerify, {
             openConflictsInSlot: openConflicts,
             ...(opts.mode === 'code-review'
-              ? { fixerDiffFiles: expectedDirtyFiles }
-              : { planDiffFiles: expectedDirtyFiles }),
+              ? { fixerDiffFiles: fixerOnlyDirtyFiles }
+              : { planDiffFiles: fixerOnlyDirtyFiles }),
           }),
           verifySkipped,
           verify_skipped: verifySkipped,
           expectedDirtyFiles,
         };
-        saveDispatchState(stateFilePath, state);
+        state = saveDispatchState(stateFilePath, state);
         continue;
       }
 
@@ -1219,6 +1382,7 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           stateFilePath,
           role: writeRole,
           config: cfg,
+          force: opts.force,
           openFindings: state.activeFindings,
           expectedDirtyFiles,
           snapshotDir,
@@ -1250,12 +1414,13 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           });
         } else {
           expectedDirtyFiles = [...new Set([...expectedDirtyFiles, ...writeOutcome.touchedFiles])];
+          fixerOnlyDirtyFiles = [...new Set([...fixerOnlyDirtyFiles, ...writeOutcome.touchedFiles])];
           state = {
             ...recordRevisionOutcome(state, { kind: 'revised' }),
             expectedDirtyFiles,
           };
         }
-        saveDispatchState(stateFilePath, state);
+        state = saveDispatchState(stateFilePath, state);
       }
     }
 

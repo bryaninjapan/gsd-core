@@ -378,6 +378,13 @@ export function auditWriteRoleRound(guard: WriteRoleGuard): WriteRoleAuditResult
     violations.push(`Protected planning files modified: ${snapAudit.modifiedPaths.join(', ')}`);
   }
 
+  const headNowRes = execGit(['rev-parse', 'HEAD'], { cwd: guard.repoRoot, timeout: 10_000 });
+  if (headNowRes.exitCode !== 0) {
+    probeErrors.push(`git rev-parse HEAD failed: ${headNowRes.stderr.trim()}`);
+  } else if (headNowRes.stdout.trim() !== guard.gitBefore) {
+    violations.push(`HEAD changed during round: expected ${guard.gitBefore}, got ${headNowRes.stdout.trim()}`);
+  }
+
   const diffRes = spawnSync('git', ['diff', '--name-only', '-z', guard.gitBefore], {
     cwd: guard.repoRoot,
     env: readOnlyGitEnv(),
@@ -484,12 +491,20 @@ function scopedRevertFiles(
   violationsOut?: string[],
 ): boolean {
   const untrackedSet = new Set(untrackedFiles.map((u) => comparableRelPath(u)));
+  const baselineSnapshotMap = new Map(
+    guard.baselineSnapshots.map((s) => [comparableRelPath(s.relPath), s]),
+  );
   let allOk = true;
   for (const rel of targetFiles) {
     const norm = normalizeRepoRelPath(rel);
     const safePath = tryWithinRoot(norm, guard.repoRoot, PathAcceptance.RelativeOnly);
     if (safePath === null) {
       allOk = false;
+      continue;
+    }
+    const baselineSnap = baselineSnapshotMap.get(comparableRelPath(norm));
+    if (baselineSnap && baselineSnap.existed && baselineSnap.content !== null) {
+      // Untracked or baseline-dirty file: restored via baselineSnapshots below rather than git checkout.
       continue;
     }
     if (untrackedSet.has(comparableRelPath(norm))) {
@@ -513,20 +528,7 @@ function scopedRevertFiles(
       timeout: 10_000,
     });
     if (coRes.exitCode !== 0) {
-      const rmRes = execGit(['rm', '-f', '--', norm], {
-        cwd: guard.repoRoot,
-        timeout: 10_000,
-      });
-      if (rmRes.exitCode !== 0) {
-        allOk = false;
-      }
-      if (fs.existsSync(safePath)) {
-        try {
-          fs.unlinkSync(safePath);
-        } catch {
-          allOk = false;
-        }
-      }
+      allOk = false;
     }
   }
   try {
@@ -568,7 +570,7 @@ export function revertWriteRoleGuard(guard: WriteRoleGuard): boolean {
 }
 
 const EXPORT_SIGNATURE_RE =
-  /^[+-]?\s*export\s+(?:default\b|\*|\{|(?:declare|abstract|async)\s+|(?:function|class|interface|type|const|let|var|enum)\b)/;
+  /^[+-]?\s*(?:export\s+(?:default\b|\*|\{|(?:declare|abstract|async)\s+|(?:function|class|interface|type|const|let|var|enum)\b)|(?:module\.)?exports(?:\.[A-Za-z_$][\w$]*)?\s*=)/;
 
 /**
  * Detect unrequested `export` signature changes in source files outside `allowedApiFiles`
@@ -583,10 +585,14 @@ export function detectPublicApiChanges(
   const allowedSet = new Set(allowedApiFiles.map((p) => comparableRelPath(p)));
   const unauthorizedApiFiles: string[] = [];
   const statusRes = execGitPorcelainZ(repoRoot);
+  if (statusRes.exitCode !== 0) {
+    return {
+      violated: true,
+      unauthorizedApiFiles: ['git-status-failed'],
+    };
+  }
   const untrackedSet = new Set(
-    statusRes.exitCode === 0
-      ? parsePorcelainZPaths(statusRes.stdout).untracked.map((u) => comparableRelPath(u))
-      : [],
+    parsePorcelainZPaths(statusRes.stdout).untracked.map((u) => comparableRelPath(u)),
   );
 
   for (const rel of diffFiles) {
@@ -653,6 +659,10 @@ export function restoreFromSnapshotDir(
       if (typeof entry.relPath !== 'string' || typeof entry.key !== 'string' || !/^[0-9a-f]{16}$/.test(entry.key)) {
         return { ok: false, restored: [] };
       }
+      const expectedKey = crypto.createHash('sha256').update(entry.relPath).digest('hex').slice(0, 16);
+      if (entry.key !== expectedKey) {
+        return { ok: false, restored: [] };
+      }
       const targetPath = tryWithinRoot(entry.relPath, repoRoot, PathAcceptance.RelativeOnly);
       if (targetPath === null) {
         return { ok: false, restored: [] };
@@ -676,17 +686,39 @@ export function restoreFromSnapshotDir(
       }
     }
 
-    // Pass 2: apply all validated restores.
+    // Pass 2: capture rollback state and apply all validated restores atomically.
+    const rollback: Array<{ targetPath: string; existed: boolean; prevBuf: Buffer | null }> = [];
     const restored: string[] = [];
-    for (const item of planned) {
-      if (item.existed && item.buf !== null) {
-        fs.mkdirSync(path.dirname(item.targetPath), { recursive: true });
-        fs.writeFileSync(item.targetPath, item.buf);
-        restored.push(item.relPath);
-      } else if (!item.existed && fs.existsSync(item.targetPath)) {
-        fs.unlinkSync(item.targetPath);
-        restored.push(item.relPath);
+    try {
+      for (const item of planned) {
+        const hadPrev = fs.existsSync(item.targetPath);
+        const prevBuf = hadPrev ? fs.readFileSync(item.targetPath) : null;
+        if (item.existed && item.buf !== null) {
+          rollback.push({ targetPath: item.targetPath, existed: hadPrev, prevBuf });
+          fs.mkdirSync(path.dirname(item.targetPath), { recursive: true });
+          fs.writeFileSync(item.targetPath, item.buf);
+          restored.push(item.relPath);
+        } else if (!item.existed && hadPrev) {
+          rollback.push({ targetPath: item.targetPath, existed: true, prevBuf });
+          fs.unlinkSync(item.targetPath);
+          restored.push(item.relPath);
+        }
       }
+    } catch {
+      for (let i = rollback.length - 1; i >= 0; i -= 1) {
+        const rb = rollback[i];
+        try {
+          if (rb.existed && rb.prevBuf !== null) {
+            fs.mkdirSync(path.dirname(rb.targetPath), { recursive: true });
+            fs.writeFileSync(rb.targetPath, rb.prevBuf);
+          } else if (!rb.existed && fs.existsSync(rb.targetPath)) {
+            fs.unlinkSync(rb.targetPath);
+          }
+        } catch {
+          // best-effort rollback on failed Pass 2
+        }
+      }
+      return { ok: false, restored: [] };
     }
     return { ok: true, restored };
   } catch {

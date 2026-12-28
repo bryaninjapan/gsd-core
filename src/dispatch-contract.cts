@@ -183,13 +183,15 @@ export function aggregateSeverityCounts(
 
 /** Build conservative alias key for cross-round and cross-format matching. */
 export function buildFindingAliasKey(
-  finding: Pick<NormalizedFinding, 'sourceKind' | 'evidenceFile' | 'dimension' | 'plan' | 'requiredProperty'>,
+  finding: Pick<NormalizedFinding, 'sourceKind' | 'evidenceFile' | 'evidenceLine' | 'dimension' | 'plan' | 'requiredProperty'>,
 ): string | null {
   const dim = finding.dimension.trim().toLowerCase();
   if (!dim) return null;
   if (finding.sourceKind === 'code') {
     const file = finding.evidenceFile?.replace(/\\/g, '/').trim();
-    return file ? `code:${file}:${dim}` : null;
+    if (!file) return null;
+    const lineBucket = typeof finding.evidenceLine === 'number' ? Math.floor(finding.evidenceLine / 15) : 'na';
+    return `code:${file}:${lineBucket}:${dim}`;
   }
   const plan = finding.plan?.trim();
   const prop = finding.requiredProperty?.trim().toLowerCase();
@@ -214,20 +216,38 @@ function mergeFindingMaxSeverity(
     SEVERITY_RANK[incoming.severity] > SEVERITY_RANK[existing.severity]
       ? incoming.severity
       : existing.severity;
-  if (maxPre === existing.preDowngradeSeverity && maxSev === existing.severity) {
+  const mergedDrift = existing.driftDetected || incoming.driftDetected;
+  const mergedDriftFields = [...new Set([...existing.driftFields, ...incoming.driftFields])];
+  const mergedDowngraded = existing.downgraded || incoming.downgraded;
+  const evidenceStatus =
+    existing.evidenceStatus && existing.evidenceStatus !== 'verified'
+      ? existing.evidenceStatus
+      : incoming.evidenceStatus ?? existing.evidenceStatus;
+  if (
+    maxPre === existing.preDowngradeSeverity &&
+    maxSev === existing.severity &&
+    mergedDrift === existing.driftDetected &&
+    mergedDriftFields.length === existing.driftFields.length &&
+    mergedDowngraded === existing.downgraded &&
+    evidenceStatus === existing.evidenceStatus
+  ) {
     return existing;
   }
   return {
     ...existing,
     severity: maxSev,
     preDowngradeSeverity: maxPre,
+    driftDetected: mergedDrift,
+    driftFields: mergedDriftFields,
+    downgraded: mergedDowngraded,
+    ...(evidenceStatus ? { evidenceStatus } : {}),
   };
 }
 
 /**
  * Deduplicate raw findings against `review-history.cts` ledger findings.
  * Ledger disposition and status win when both formats represent the same issue,
- * while merging duplicate IDs with severity-max (`critical > warning > info`).
+ * while merging duplicate IDs/aliases with severity-max (`critical > warning > info`).
  */
 export function deduplicateCrossFormatFindings(
   rawFindings: readonly NormalizedFinding[],
@@ -236,7 +256,6 @@ export function deduplicateCrossFormatFindings(
   const result: NormalizedFinding[] = [];
   const indexById = new Map<string, number>();
   const indexByAlias = new Map<string, number>();
-  const isCanonicalReviewId = (id: string): boolean => /^(?:CR|BL|WR|IN)-\d+$/.test(id);
   const pushOrMerge = (f: NormalizedFinding): void => {
     if (f.id && indexById.has(f.id)) {
       const idx = indexById.get(f.id)!;
@@ -244,7 +263,7 @@ export function deduplicateCrossFormatFindings(
       return;
     }
     const alias = buildFindingAliasKey(f);
-    if (!isCanonicalReviewId(f.id) && alias && indexByAlias.has(alias)) {
+    if (alias && indexByAlias.has(alias)) {
       const idx = indexByAlias.get(alias)!;
       result[idx] = mergeFindingMaxSeverity(result[idx], f);
       return;
@@ -746,19 +765,25 @@ export function parsePlanIssuesToFindings(markdownText: string): NormalizedFindi
   const flush = (): void => {
     if (!current) return;
     idx += 1;
-    const rawSev = (current.severity ?? current.level ?? 'WARNING').toUpperCase();
-    const prefix = rawSev === 'BLOCKER' ? 'BL' : rawSev === 'INFO' ? 'IN' : 'WR';
-    const norm = normalizeSeverity(rawSev, prefix);
+    const rawSev = (current.severity ?? current.level ?? '').trim().toUpperCase();
+    const missingSeverity = rawSev.length === 0;
+    const norm = missingSeverity
+      ? { severity: null, drifted: true, reason: 'Missing severity' }
+      : normalizeSeverity(rawSev, undefined);
+    const prefix = rawSev === 'BLOCKER' ? 'BL' : rawSev === 'INFO' ? 'IN' : rawSev === 'WARNING' ? 'WR' : 'BL';
     const severity: CanonicalSeverity = norm.severity ?? 'critical';
     const id = current.id || `${prefix}-PLAN-${idx}`;
     const rawDesc = current.description || current.issue || current.title || '';
     const missingDesc = !rawDesc.trim();
     const desc = missingDesc ? `Issue entry missing description (${id})` : rawDesc;
+    const driftFields: string[] = [];
+    if (missingSeverity || norm.drifted) driftFields.push('severity');
+    if (missingDesc) driftFields.push('description');
     out.push({
       id,
       sourceKind: 'plan',
-      severity: missingDesc ? 'critical' : severity,
-      preDowngradeSeverity: missingDesc ? 'critical' : severity,
+      severity: missingDesc || missingSeverity || norm.drifted ? 'critical' : severity,
+      preDowngradeSeverity: missingDesc || missingSeverity || norm.drifted ? 'critical' : severity,
       downgraded: false,
       dimension: current.dimension || 'plan-check',
       ...(current.plan ? { plan: current.plan } : {}),
@@ -768,8 +793,8 @@ export function parsePlanIssuesToFindings(markdownText: string): NormalizedFindi
       description: desc,
       recurrence: 1,
       disposition: 'open',
-      driftDetected: norm.drifted || missingDesc,
-      driftFields: missingDesc ? ['description'] : [],
+      driftDetected: norm.drifted || missingDesc || missingSeverity,
+      driftFields,
     });
     current = null;
   };
@@ -817,6 +842,27 @@ export type ParseCheckOutputResult =
   | { readonly ok: true; readonly findings: NormalizedFinding[]; readonly explicitPass: boolean }
   | { readonly ok: false; readonly reason: 'unparseable_output'; readonly detail: string };
 
+function hasExplicitPassMarker(mode: 'plan-check' | 'code-review', rawText: string): boolean {
+  const text = rawText.replace(/\r\n|\r/g, '\n').trim();
+  if (!text) return false;
+  if (/\b(?:NOT\s+PASSED|NOT\s+CLEAN|FAILED|FAILING|BLOCKERS?\s+REMAIN|STILL\s+BROKEN|BUT\s+NOW\s+BROKEN|NO\s+LONGER\s+PASS)\b/i.test(text)) {
+    return false;
+  }
+  if (/^status:\s*(?:passed|clean)\s*$/im.test(text)) {
+    return true;
+  }
+  if (mode === 'plan-check') {
+    if (/^##\s*Result\s*\n+\s*(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES)\b/im.test(text)) {
+      return true;
+    }
+    return /^(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES)\.?\s*$/im.test(text);
+  }
+  if (/^##\s*(?:Result|Summary)\s*\n+\s*(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\b/im.test(text)) {
+    return true;
+  }
+  return /^(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\.?\s*$/im.test(text);
+}
+
 /**
  * Fail-closed parser for `check` / `code-review` outputs:
  * rejects unparseable prose that has neither structured findings nor an explicit PASS/clean marker.
@@ -834,10 +880,7 @@ export function parseCheckOutput(
     if (findings.length > 0) {
       return { ok: true, findings, explicitPass: false };
     }
-    const hasExplicitPass =
-      /\b(?:VERIFICATION PASSED|PASSED|NO ISSUES(?: FOUND)?|0 ISSUES)\b/i.test(text) ||
-      /^status:\s*(?:passed|clean)\b/im.test(text);
-    if (hasExplicitPass) {
+    if (hasExplicitPassMarker('plan-check', text)) {
       return { ok: true, findings: [], explicitPass: true };
     }
     return {
@@ -850,10 +893,7 @@ export function parseCheckOutput(
   if (findings.length > 0) {
     return { ok: true, findings, explicitPass: false };
   }
-  const hasExplicitClean =
-    /\b(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\b/i.test(text) ||
-    /^status:\s*(?:clean|passed)\b/im.test(text);
-  if (hasExplicitClean) {
+  if (hasExplicitPassMarker('code-review', text)) {
     return { ok: true, findings: [], explicitPass: true };
   }
   return {

@@ -5635,18 +5635,28 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
       if (fs.existsSync(slotPath)) {
         const md = fs.readFileSync(slotPath, 'utf8');
         const targetProp = current.pendingConflict && current.pendingConflict.requiredProperty;
-        const updatedMd = md
-          .split(/\r?\n/)
-          .map((line) => {
-            if (/^[ \t]*- \[ \] REVISION_CONFLICT\b/.test(line)) {
-              if (!targetProp || line.includes(targetProp)) {
-                return line.replace('- [ ] REVISION_CONFLICT', '- [x] REVISION_CONFLICT');
+        const targetKey =
+          current.pendingConflict && current.pendingConflict.dimension && current.pendingConflict.target
+            ? `${current.pendingConflict.dimension}/${current.pendingConflict.target}`
+            : null;
+        if (targetProp) {
+          let replaced = false;
+          const updatedMd = md
+            .split(/\r?\n/)
+            .map((line) => {
+              if (!replaced && /^[ \t]*- \[ \] REVISION_CONFLICT\b/.test(line)) {
+                const matchesProp = line.includes(targetProp);
+                const matchesKey = !targetKey || line.includes(targetKey);
+                if (matchesProp && matchesKey) {
+                  replaced = true;
+                  return line.replace('- [ ] REVISION_CONFLICT', '- [x] REVISION_CONFLICT');
+                }
               }
-            }
-            return line;
-          })
-          .join('\n');
-        if (updatedMd !== md) fs.writeFileSync(slotPath, updatedMd, 'utf8');
+              return line;
+            })
+            .join('\n');
+          if (updatedMd !== md) fs.writeFileSync(slotPath, updatedMd, 'utf8');
+        }
       }
     } else if (action === 'proceed' || action === 'adjust') {
       next = loopLib.resolveEscalation(current, action, resolution);

@@ -208,5 +208,11 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     assert.deepEqual(apiCheck.unauthorizedApiFiles, ['api.ts', 'new-api.js']);
     const allowedApiCheck = detectPublicApiChanges(tmpDir, head, ['api.ts'], ['api.ts']);
     assert.equal(allowedApiCheck.violated, false);
+
+    // W7: CommonJS exports.x = / module.exports = detected
+    fs.writeFileSync(path.join(tmpDir, 'cjs-api.cjs'), 'exports.added = function () {};\n');
+    const cjsApiCheck = detectPublicApiChanges(tmpDir, head, ['cjs-api.cjs'], []);
+    assert.equal(cjsApiCheck.violated, true);
+    assert.deepEqual(cjsApiCheck.unauthorizedApiFiles, ['cjs-api.cjs']);
   });
 });

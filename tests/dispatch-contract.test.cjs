@@ -195,7 +195,7 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     assert.equal(tracked[1].recurrence, 1);
     assert.equal(tracked[2].recurrence, 2);
     assert.equal(tracked[3].recurrence, 1);
-    assert.equal(buildFindingAliasKey(round1[0]), 'code:src/auth.ts:security');
+    assert.equal(buildFindingAliasKey(round1[0]), 'code:src/auth.ts:0:security');
   });
 
   test('CONT-03: loads open findings via review-history.cts (computeOpenFindings, computeIdSeed, checkReviewIds)', () => {
@@ -416,5 +416,26 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     assert.equal(aliasMerged.length, 1);
     assert.equal(aliasMerged[0].severity, 'critical');
     assert.equal(aliasMerged[0].preDowngradeSeverity, 'critical');
+
+    // B5: Negated pass prose must NOT trigger explicitPass, and unknown severity FATAL must drift
+    const negatedPlan = parseCheckOutput('plan-check', 'NOT PASSED, 3 blockers remain.');
+    assert.equal(negatedPlan.ok, false);
+    assert.equal(negatedPlan.reason, 'unparseable_output');
+
+    const negatedCode = parseCheckOutput('code-review', 'Previous run PASSED but now broken.');
+    assert.equal(negatedCode.ok, false);
+    assert.equal(negatedCode.reason, 'unparseable_output');
+
+    const fatalPlan = parsePlanIssuesToFindings('## Issues\n- severity: FATAL\n  plan: 03-01\n  description: Bad\n');
+    assert.equal(fatalPlan.length, 1);
+    assert.equal(fatalPlan[0].severity, 'critical');
+    assert.equal(fatalPlan[0].driftDetected, true);
+
+    // W6: Canonical IDs also deduplicate by alias and preserve driftDetected on merge
+    const can1 = makeFinding({ id: 'WR-01', severity: 'warning', preDowngradeSeverity: 'warning', evidenceFile: 'src/y.ts', evidenceLine: 5, dimension: 'sec', driftDetected: false });
+    const can2 = makeFinding({ id: 'CR-02', severity: 'critical', preDowngradeSeverity: 'critical', evidenceFile: 'src/y.ts', evidenceLine: 5, dimension: 'sec', driftDetected: true, driftFields: ['severity'] });
+    const canMerged = deduplicateCrossFormatFindings([can2], [can1]);
+    assert.equal(canMerged.length, 1);
+    assert.equal(canMerged[0].driftDetected, true);
   });
 });

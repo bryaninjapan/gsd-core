@@ -1081,13 +1081,14 @@ When the planner returns `## ⚠ Source Audit: Unplanned Items Found`, items fro
 
 ## 10. Spawn gsd-plan-checker Agent
 
-**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Before spawning `gsd-plan-checker` manually, check `workflow.dispatch_loop.enabled` (do not swallow config errors silently):
+**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Before spawning `gsd-plan-checker` manually, check `workflow.dispatch_loop.enabled` (fail-closed on config error):
 ```bash
-: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "WARNING: failed to read workflow.dispatch_loop.enabled" >&2; DISPATCH_LOOP="false"; }
+: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "ERROR: failed to read workflow.dispatch_loop.enabled" >&2; exit 1; }
 ```
 When `DISPATCH_LOOP` is `"true"`, execute:
 ```bash
-: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${phase_number}" --kind plan ${AUTO_FLAG:-} ${GSD_WS:+--ws=${GSD_WS##* }}
+AUTO_FLAG=""; if [ "${AUTO_MODE:-false}" = "true" ]; then AUTO_FLAG="--auto"; fi
+: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_NUMBER}" --kind plan ${AUTO_FLAG} ${GSD_WS:+--ws=${GSD_WS##* }}
 ```
 Then **stop the manual checker/reviser loop below** (do not double-run). If `DISPATCH-STATE.json` reports `CONVERGED` or `ESCALATED_PROCEEDED`, proceed to completion; if `ESCALATED` or `CONFLICT`, present the recorded reason/conflict to the user and resolve via `dispatch-loop resolve`. When `DISPATCH_LOOP` is `"false"`, continue with the standard flow below.
 

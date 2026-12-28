@@ -68,6 +68,7 @@ describe('dispatch-cli (WIRE-01)', () => {
       },
     });
     const statePath = path.join(phaseDir, 'DISPATCH-STATE.json');
+    if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
     saveDispatchState(statePath, st);
 
     const resolveConflictRes = await runGsdToolsAsync(
@@ -142,6 +143,7 @@ describe('dispatch-cli (WIRE-01)', () => {
         alternatives: 'Drop Prop A',
       },
     });
+    if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
     saveDispatchState(statePath, st);
     fs.writeFileSync(
       path.join(phaseDir, 'REVIEWS.md'),

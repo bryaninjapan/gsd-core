@@ -1,0 +1,649 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.createInitialLoopState = createInitialLoopState;
+exports.loadDispatchStateStrict = loadDispatchStateStrict;
+exports.saveDispatchState = saveDispatchState;
+exports.sanitizeConflictField = sanitizeConflictField;
+exports.countOpenConflictsInSlot = countOpenConflictsInSlot;
+exports.upsertConflictSlot = upsertConflictSlot;
+exports.filterClosedScopeFindings = filterClosedScopeFindings;
+exports.startLoop = startLoop;
+exports.recordCheckOutcome = recordCheckOutcome;
+exports.retryFailedStep = retryFailedStep;
+exports.evaluateRound = evaluateRound;
+exports.recordRevisionOutcome = recordRevisionOutcome;
+exports.resolveConflict = resolveConflict;
+exports.resolveEscalation = resolveEscalation;
+exports.recordAuditViolation = recordAuditViolation;
+const node_fs_1 = __importDefault(require("node:fs"));
+const node_path_1 = __importDefault(require("node:path"));
+const dispatch_contract_cjs_1 = require("./dispatch-contract.cjs");
+const shell_command_projection_cjs_1 = require("./shell-command-projection.cjs");
+const DEFAULT_CONFIG = {
+    maxRounds: 3,
+    zeroWarning: false,
+    maxTotalRetries: 2,
+    autoMode: false,
+};
+const CONFLICT_SLOT_BEGIN = '<!-- gsd:plan-revision-conflicts:begin -->';
+const CONFLICT_SLOT_END = '<!-- gsd:plan-revision-conflicts:end -->';
+function createInitialLoopState(mode, config = {}) {
+    return {
+        version: 1,
+        mode,
+        state: 'IDLE',
+        iteration: 0,
+        maxRounds: config.maxRounds ?? DEFAULT_CONFIG.maxRounds,
+        zeroWarning: config.zeroWarning ?? DEFAULT_CONFIG.zeroWarning,
+        prevIssueCount: null,
+        retryCount: 0,
+        maxTotalRetries: config.maxTotalRetries ?? DEFAULT_CONFIG.maxTotalRetries,
+        autoMode: config.autoMode ?? DEFAULT_CONFIG.autoMode,
+        conflictCount: 0,
+        previousConflictProperty: null,
+        pendingConflict: null,
+        openFindingIds: [],
+        round1Findings: [],
+        activeFindings: [],
+        recurrenceMap: {},
+        backlogFindings: [],
+        arbitrationHistory: [],
+        escalationReason: null,
+        failureReason: null,
+        failedStep: null,
+    };
+}
+const VALID_LOOP_STATES = new Set([
+    'IDLE',
+    'CHECKING',
+    'EVALUATING',
+    'REVISING',
+    'CONFLICT',
+    'CONVERGED',
+    'ESCALATED',
+    'ESCALATED_PROCEEDED',
+    'FAILED',
+]);
+function isFindingShape(v) {
+    if (!v || typeof v !== 'object')
+        return false;
+    const f = v;
+    return (typeof f.id === 'string' &&
+        typeof f.dimension === 'string' &&
+        f.dimension.trim().length > 0 &&
+        (f.sourceKind === 'plan' || f.sourceKind === 'code') &&
+        (f.severity === 'critical' || f.severity === 'warning' || f.severity === 'info'));
+}
+function loadDispatchStateStrict(stateFilePath) {
+    if (!node_fs_1.default.existsSync(stateFilePath)) {
+        return { status: 'missing' };
+    }
+    let parsed;
+    try {
+        const raw = node_fs_1.default.readFileSync(stateFilePath, 'utf8');
+        parsed = JSON.parse(raw);
+    }
+    catch (err) {
+        return {
+            status: 'corrupt',
+            error: `Corrupt DISPATCH-STATE.json: ${err instanceof Error ? err.message : String(err)}`,
+        };
+    }
+    if (!parsed ||
+        parsed.version !== 1 ||
+        (parsed.mode !== 'plan-check' && parsed.mode !== 'code-review') ||
+        !VALID_LOOP_STATES.has(parsed.state) ||
+        typeof parsed.zeroWarning !== 'boolean' ||
+        typeof parsed.autoMode !== 'boolean' ||
+        !Number.isInteger(parsed.iteration) ||
+        parsed.iteration < 0 ||
+        !Number.isInteger(parsed.maxRounds) ||
+        parsed.maxRounds < 1 ||
+        !Number.isInteger(parsed.retryCount) ||
+        parsed.retryCount < 0 ||
+        !Number.isInteger(parsed.maxTotalRetries) ||
+        parsed.maxTotalRetries < 0 ||
+        !Number.isInteger(parsed.conflictCount) ||
+        parsed.conflictCount < 0 ||
+        (parsed.failedStep !== null && parsed.failedStep !== 'CHECKING' && parsed.failedStep !== 'REVISING') ||
+        typeof parsed.recurrenceMap !== 'object' ||
+        parsed.recurrenceMap === null ||
+        Array.isArray(parsed.recurrenceMap) ||
+        !Array.isArray(parsed.openFindingIds) ||
+        !parsed.openFindingIds.every((id) => typeof id === 'string') ||
+        (parsed.prevIssueCount !== null && (!Number.isInteger(parsed.prevIssueCount) || parsed.prevIssueCount < 0)) ||
+        !Object.values(parsed.recurrenceMap).every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 1) ||
+        (parsed.pendingConflict !== null &&
+            (typeof parsed.pendingConflict !== 'object' ||
+                typeof parsed.pendingConflict.dimension !== 'string' ||
+                typeof parsed.pendingConflict.target !== 'string' ||
+                typeof parsed.pendingConflict.requiredProperty !== 'string')) ||
+        (parsed.stateSeq !== undefined && (!Number.isInteger(parsed.stateSeq) || parsed.stateSeq < 1)) ||
+        !Array.isArray(parsed.round1Findings) ||
+        !parsed.round1Findings.every(isFindingShape) ||
+        !Array.isArray(parsed.activeFindings) ||
+        !parsed.activeFindings.every(isFindingShape) ||
+        !Array.isArray(parsed.backlogFindings) ||
+        !parsed.backlogFindings.every(isFindingShape) ||
+        !Array.isArray(parsed.arbitrationHistory) ||
+        (parsed.verifySkipped !== undefined && typeof parsed.verifySkipped !== 'boolean') ||
+        (parsed.verify_skipped !== undefined && typeof parsed.verify_skipped !== 'boolean') ||
+        (parsed.verifySkipped !== undefined &&
+            parsed.verify_skipped !== undefined &&
+            parsed.verifySkipped !== parsed.verify_skipped) ||
+        (parsed.expectedDirtyFiles !== undefined &&
+            (!Array.isArray(parsed.expectedDirtyFiles) ||
+                !parsed.expectedDirtyFiles.every((p) => typeof p === 'string')))) {
+        return { status: 'corrupt', error: 'DISPATCH-STATE.json failed schema validation' };
+    }
+    return { status: 'ok', state: parsed };
+}
+const LOCK_STALE_MS = 30_000;
+function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0)
+        return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (err) {
+        return err.code === 'EPERM';
+    }
+}
+function saveDispatchState(stateFilePath, state) {
+    const dir = node_path_1.default.dirname(stateFilePath);
+    node_fs_1.default.mkdirSync(dir, { recursive: true });
+    const lockPath = `${stateFilePath}.lock`;
+    const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+    let lockFd = null;
+    const deadline = Date.now() + 2000;
+    while (lockFd === null) {
+        try {
+            lockFd = node_fs_1.default.openSync(lockPath, 'wx');
+            node_fs_1.default.writeSync(lockFd, `${lockToken}\n`);
+        }
+        catch (err) {
+            const code = err.code;
+            if (code === 'EEXIST') {
+                try {
+                    const st = node_fs_1.default.statSync(lockPath);
+                    const ownerRaw = node_fs_1.default.readFileSync(lockPath, 'utf8').trim();
+                    const ownerPid = Number(ownerRaw.split(':')[0]);
+                    if (Date.now() - st.mtimeMs > LOCK_STALE_MS && !isPidAlive(ownerPid)) {
+                        if (node_fs_1.default.readFileSync(lockPath, 'utf8').trim() === ownerRaw) {
+                            node_fs_1.default.unlinkSync(lockPath);
+                            continue;
+                        }
+                    }
+                }
+                catch {
+                    /* lock removed concurrently */
+                }
+                if (Date.now() < deadline) {
+                    const until = Date.now() + 10;
+                    while (Date.now() < until) {
+                        /* bounded spin wait */
+                    }
+                    continue;
+                }
+            }
+            throw err;
+        }
+    }
+    const releaseLock = () => {
+        try {
+            if (lockFd !== null)
+                node_fs_1.default.closeSync(lockFd);
+        }
+        catch {
+            /* ignore */
+        }
+        try {
+            if (node_fs_1.default.existsSync(lockPath) && node_fs_1.default.readFileSync(lockPath, 'utf8').trim() === lockToken) {
+                node_fs_1.default.unlinkSync(lockPath);
+            }
+        }
+        catch {
+            /* ignore */
+        }
+    };
+    // Fail closed on corrupt existing state and enforce monotonic CAS unconditionally.
+    const existing = loadDispatchStateStrict(stateFilePath);
+    if (existing.status === 'corrupt') {
+        releaseLock();
+        throw new Error(`Refusing to overwrite corrupt state: ${existing.error}`);
+    }
+    if (existing.status === 'ok') {
+        const diskSeq = existing.state.stateSeq ?? 0;
+        const callerSeq = state.stateSeq ?? 0;
+        if (callerSeq < diskSeq) {
+            releaseLock();
+            throw new Error(`Concurrent state modification detected (expected stateSeq >= ${diskSeq}, got ${callerSeq})`);
+        }
+    }
+    const nextState = {
+        ...state,
+        stateSeq: (existing.status === 'ok' ? (existing.state.stateSeq ?? 0) : (state.stateSeq ?? 0)) + 1,
+    };
+    const tmpPath = `${stateFilePath}.tmp.${process.pid}.${Date.now()}`;
+    try {
+        node_fs_1.default.writeFileSync(tmpPath, `${JSON.stringify(nextState, null, 2)}\n`, 'utf8');
+        (0, shell_command_projection_cjs_1.retryRenameSync)(tmpPath, stateFilePath);
+        return nextState;
+    }
+    catch (err) {
+        try {
+            if (node_fs_1.default.existsSync(tmpPath))
+                node_fs_1.default.unlinkSync(tmpPath);
+        }
+        catch {
+            /* ignore cleanup error */
+        }
+        throw err;
+    }
+    finally {
+        releaseLock();
+    }
+}
+/**
+ * Sanitize agent-authored conflict text into a single-line safe string:
+ * collapse whitespace/newlines/tabs and strip leading `#`, `-`, `|`, or backtick fences.
+ */
+function sanitizeConflictField(value) {
+    const collapsed = value.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return collapsed.replace(/^[#\-|`]+/, '').trim();
+}
+function formatConflictLine(conflict) {
+    const dim = sanitizeConflictField(conflict.dimension);
+    const tgt = sanitizeConflictField(conflict.target);
+    const prop = sanitizeConflictField(conflict.requiredProperty);
+    const withRule = sanitizeConflictField(conflict.conflictsWith);
+    const alts = sanitizeConflictField(conflict.alternatives);
+    return `- [ ] REVISION_CONFLICT ${dim}/${tgt} — required_property: ${prop} | conflicts with: ${withRule} | alternatives: ${alts}`;
+}
+function countOpenConflictsInSlot(markdown) {
+    const beginIdx = markdown.indexOf(CONFLICT_SLOT_BEGIN);
+    const endIdx = markdown.indexOf(CONFLICT_SLOT_END);
+    if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx)
+        return 0;
+    const slotBody = markdown.slice(beginIdx + CONFLICT_SLOT_BEGIN.length, endIdx);
+    const lines = slotBody.replace(/\r\n|\r/g, '\n').split('\n');
+    let count = 0;
+    for (const line of lines) {
+        if (line.trimStart().startsWith('- [ ] REVISION_CONFLICT'))
+            count += 1;
+    }
+    return count;
+}
+/**
+ * Idempotently append a sanitized conflict checkbox line inside the writer-owned slot.
+ */
+function upsertConflictSlot(markdown, conflict) {
+    const line = formatConflictLine(conflict);
+    const beginIdx = markdown.indexOf(CONFLICT_SLOT_BEGIN);
+    const endIdx = markdown.indexOf(CONFLICT_SLOT_END);
+    if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx) {
+        const sep = markdown.endsWith('\n') || markdown.length === 0 ? '' : '\n';
+        return `${markdown}${sep}\n${CONFLICT_SLOT_BEGIN}\n## Plan-Revision Conflicts\n\n${line}\n${CONFLICT_SLOT_END}\n`;
+    }
+    const before = markdown.slice(0, beginIdx + CONFLICT_SLOT_BEGIN.length);
+    const middle = markdown.slice(beginIdx + CONFLICT_SLOT_BEGIN.length, endIdx);
+    const after = markdown.slice(endIdx);
+    if (middle.includes(line)) {
+        return markdown;
+    }
+    const normalizedMid = middle.replace(/\r\n|\r/g, '\n').trimEnd();
+    const header = normalizedMid.includes('## Plan-Revision Conflicts')
+        ? normalizedMid
+        : `${normalizedMid}\n## Plan-Revision Conflicts\n`;
+    return `${before}${header}\n${line}\n${after}`;
+}
+function matchesRound1Target(finding, round1) {
+    const alias = (0, dispatch_contract_cjs_1.buildFindingAliasKey)(finding);
+    for (const r1 of round1) {
+        if (finding.id && r1.id && finding.id === r1.id)
+            return true;
+        const r1Alias = (0, dispatch_contract_cjs_1.buildFindingAliasKey)(r1);
+        if (alias && r1Alias && alias === r1Alias)
+            return true;
+        if (finding.sourceKind === 'plan' &&
+            finding.requiredProperty &&
+            r1.requiredProperty &&
+            finding.requiredProperty.trim().toLowerCase() === r1.requiredProperty.trim().toLowerCase()) {
+            return true;
+        }
+    }
+    return false;
+}
+/**
+ * Round 1 keeps all findings in-scope.
+ * Round 2+ enforces closed-scope verification:
+ * - Plan-check: keeps Round 1 items and new `critical` (BLOCKER) regressions touching changed plans or Round 1 invariants; routes new warnings/info to backlog.
+ * - Code-review: keeps Round 1 items and regressions whose `evidenceFile` is in `fixerDiffFiles` or shares a Round 1 target/invariant; routes out-of-scope items to backlog.
+ */
+function filterClosedScopeFindings(findings, ctx) {
+    if (ctx.iteration <= 1) {
+        return { inScope: [...findings], backlog: [] };
+    }
+    const diffSet = new Set((ctx.mode === 'code-review' ? ctx.fixerDiffFiles ?? [] : ctx.planDiffFiles ?? []).map((p) => p.replace(/\\/g, '/')));
+    const inScope = [];
+    const backlog = [];
+    for (const f of findings) {
+        if (f.dimension === 'verify-runner') {
+            inScope.push(f);
+            continue;
+        }
+        if (matchesRound1Target(f, ctx.round1Findings)) {
+            inScope.push(f);
+            continue;
+        }
+        const effectiveSeverity = f.preDowngradeSeverity ?? f.severity;
+        if (ctx.mode === 'code-review') {
+            const file = f.evidenceFile?.replace(/\\/g, '/');
+            const isRegression = file !== undefined && diffSet.has(file);
+            if (isRegression && (effectiveSeverity === 'critical' || effectiveSeverity === 'warning')) {
+                inScope.push(f);
+            }
+            else {
+                backlog.push(f);
+            }
+        }
+        else {
+            const planFile = f.plan;
+            const inChangedPlan = planFile !== undefined &&
+                [...diffSet].some((d) => {
+                    const base = node_path_1.default.posix.basename(d);
+                    return base === `${planFile}-PLAN.md` || base === planFile;
+                });
+            if (effectiveSeverity === 'critical' && (inChangedPlan || diffSet.size === 0)) {
+                inScope.push(f);
+            }
+            else {
+                backlog.push(f);
+            }
+        }
+    }
+    return { inScope, backlog };
+}
+function startLoop(state) {
+    if (state.state !== 'IDLE') {
+        throw new Error(`Cannot startLoop from state ${state.state}`);
+    }
+    return {
+        ...state,
+        state: 'CHECKING',
+        iteration: 1,
+        escalationReason: null,
+        failureReason: null,
+        failedStep: null,
+    };
+}
+function recordCheckOutcome(state, status) {
+    if (state.state !== 'CHECKING') {
+        throw new Error(`Cannot recordCheckOutcome from state ${state.state}`);
+    }
+    if (status.kind === 'dispatch_failed') {
+        return {
+            ...state,
+            state: 'FAILED',
+            failedStep: 'CHECKING',
+            failureReason: `${status.reason}: ${status.detail}`,
+        };
+    }
+    return {
+        ...state,
+        state: 'EVALUATING',
+        failedStep: null,
+        failureReason: null,
+    };
+}
+function retryFailedStep(state, targetStep) {
+    if (state.state !== 'FAILED') {
+        throw new Error(`Cannot retryFailedStep from state ${state.state}`);
+    }
+    const resumeStep = state.failedStep ?? targetStep;
+    if (!resumeStep) {
+        throw new Error('Cannot retryFailedStep: failedStep is unknown');
+    }
+    if (targetStep && state.failedStep && targetStep !== state.failedStep) {
+        throw new Error(`Cannot retryFailedStep into ${targetStep}; failed step was ${state.failedStep}`);
+    }
+    if (state.retryCount >= state.maxTotalRetries) {
+        return {
+            ...state,
+            state: 'ESCALATED',
+            escalationReason: `Retry budget exhausted (${state.retryCount}/${state.maxTotalRetries}): ${state.failureReason ?? 'unknown failure'}`,
+        };
+    }
+    return {
+        ...state,
+        state: resumeStep,
+        retryCount: state.retryCount + 1,
+        failedStep: null,
+        failureReason: null,
+    };
+}
+function evaluateRound(state, rawFindings, opts = {}) {
+    if (state.state !== 'EVALUATING') {
+        throw new Error(`Cannot evaluateRound from state ${state.state}`);
+    }
+    const dedupedRaw = (0, dispatch_contract_cjs_1.deduplicateCrossFormatFindings)(rawFindings, []);
+    const tracked = state.iteration <= 1
+        ? dedupedRaw.map((f) => ({ ...f, recurrence: f.recurrence || 1 }))
+        : (0, dispatch_contract_cjs_1.trackFindingRecurrence)(state.activeFindings, dedupedRaw);
+    const recurrenceMap = { ...state.recurrenceMap };
+    for (const f of tracked) {
+        recurrenceMap[f.id] = f.recurrence;
+    }
+    const allCounts = (0, dispatch_contract_cjs_1.aggregateSeverityCounts)(tracked);
+    const { inScope, backlog } = filterClosedScopeFindings(tracked, {
+        mode: state.mode,
+        iteration: state.iteration,
+        round1Findings: state.iteration <= 1 ? tracked : state.round1Findings,
+        fixerDiffFiles: opts.fixerDiffFiles,
+        planDiffFiles: opts.planDiffFiles,
+    });
+    const counts = (0, dispatch_contract_cjs_1.aggregateSeverityCounts)(inScope);
+    const openIds = inScope.map((f) => f.id);
+    const nextRound1 = state.iteration <= 1 ? tracked : state.round1Findings;
+    const allBacklog = (0, dispatch_contract_cjs_1.deduplicateCrossFormatFindings)([...state.backlogFindings, ...backlog], []);
+    if (allCounts.driftCount > 0) {
+        return {
+            ...state,
+            state: 'ESCALATED',
+            round1Findings: nextRound1,
+            activeFindings: inScope,
+            openFindingIds: openIds,
+            recurrenceMap,
+            backlogFindings: allBacklog,
+            escalationReason: `Schema drift detected (${allCounts.driftCount} drifted finding(s))`,
+        };
+    }
+    if ((opts.openConflictsInSlot ?? 0) > 0) {
+        return {
+            ...state,
+            state: 'ESCALATED',
+            round1Findings: nextRound1,
+            activeFindings: inScope,
+            openFindingIds: openIds,
+            recurrenceMap,
+            backlogFindings: allBacklog,
+            escalationReason: 'Open REVISION_CONFLICT entries remain unresolved in conflict slot',
+        };
+    }
+    const effective = state.zeroWarning ? counts.preDowngrade : counts;
+    const isConverged = state.zeroWarning
+        ? effective.criticalCount === 0 && effective.warningCount === 0
+        : effective.criticalCount === 0;
+    if (isConverged) {
+        return {
+            ...state,
+            state: 'CONVERGED',
+            round1Findings: nextRound1,
+            activeFindings: inScope,
+            openFindingIds: openIds,
+            recurrenceMap,
+            backlogFindings: allBacklog,
+            escalationReason: null,
+        };
+    }
+    const gateIssueCount = effective.criticalCount + effective.warningCount;
+    if (state.prevIssueCount !== null && gateIssueCount >= state.prevIssueCount) {
+        return {
+            ...state,
+            state: 'ESCALATED',
+            round1Findings: nextRound1,
+            activeFindings: inScope,
+            openFindingIds: openIds,
+            recurrenceMap,
+            backlogFindings: allBacklog,
+            escalationReason: `Revision loop stalled (in-scope count ${gateIssueCount} >= previous ${state.prevIssueCount})`,
+        };
+    }
+    if (state.iteration >= state.maxRounds) {
+        return {
+            ...state,
+            state: 'ESCALATED',
+            round1Findings: nextRound1,
+            activeFindings: inScope,
+            openFindingIds: openIds,
+            recurrenceMap,
+            backlogFindings: allBacklog,
+            escalationReason: `Iteration cap reached (${state.iteration}/${state.maxRounds}) with ${gateIssueCount} open in-scope issue(s)`,
+        };
+    }
+    return {
+        ...state,
+        state: 'REVISING',
+        prevIssueCount: gateIssueCount,
+        round1Findings: nextRound1,
+        activeFindings: inScope,
+        openFindingIds: openIds,
+        recurrenceMap,
+        backlogFindings: allBacklog,
+    };
+}
+function recordRevisionOutcome(state, outcome) {
+    if (state.state !== 'REVISING') {
+        throw new Error(`Cannot recordRevisionOutcome from state ${state.state}`);
+    }
+    if (outcome.kind === 'failed') {
+        const detail = outcome.status.kind === 'dispatch_failed' ? `${outcome.status.reason}: ${outcome.status.detail}` : 'revision failed';
+        return {
+            ...state,
+            state: 'FAILED',
+            failedStep: 'REVISING',
+            failureReason: detail,
+        };
+    }
+    if (outcome.kind === 'conflict') {
+        const nextConflictCount = state.conflictCount + 1;
+        const isRepeat = state.previousConflictProperty === outcome.conflict.requiredProperty;
+        if (state.autoMode) {
+            return {
+                ...state,
+                state: 'ESCALATED',
+                conflictCount: nextConflictCount,
+                previousConflictProperty: outcome.conflict.requiredProperty,
+                pendingConflict: outcome.conflict,
+                escalationReason: 'PLANNING STOPPED: REVISION_CONFLICT in unattended (--auto) mode',
+            };
+        }
+        if (nextConflictCount >= 3 || isRepeat) {
+            return {
+                ...state,
+                state: 'ESCALATED',
+                conflictCount: nextConflictCount,
+                previousConflictProperty: outcome.conflict.requiredProperty,
+                pendingConflict: outcome.conflict,
+                escalationReason: isRepeat
+                    ? `Conflict stalled on repeated required_property: ${outcome.conflict.requiredProperty}`
+                    : `Conflict cap reached (${nextConflictCount}/3)`,
+            };
+        }
+        return {
+            ...state,
+            state: 'CONFLICT',
+            conflictCount: nextConflictCount,
+            previousConflictProperty: outcome.conflict.requiredProperty,
+            pendingConflict: outcome.conflict,
+        };
+    }
+    return {
+        ...state,
+        state: 'CHECKING',
+        iteration: state.iteration + 1,
+        retryCount: 0,
+        previousConflictProperty: null,
+        pendingConflict: null,
+    };
+}
+function resolveConflict(state, resolution, timestamp = new Date().toISOString()) {
+    if (state.state !== 'CONFLICT') {
+        throw new Error(`Cannot resolveConflict from state ${state.state}`);
+    }
+    return {
+        ...state,
+        state: 'REVISING',
+        pendingConflict: null,
+        arbitrationHistory: [
+            ...state.arbitrationHistory,
+            {
+                timestamp,
+                action: 'resolve_conflict',
+                reason: state.pendingConflict?.requiredProperty ?? 'conflict',
+                resolution,
+            },
+        ],
+    };
+}
+function resolveEscalation(state, decision, reason, timestamp = new Date().toISOString()) {
+    if (state.state !== 'ESCALATED') {
+        throw new Error(`Cannot resolveEscalation from state ${state.state}`);
+    }
+    if (decision === 'proceed') {
+        return {
+            ...state,
+            state: 'ESCALATED_PROCEEDED',
+            arbitrationHistory: [
+                ...state.arbitrationHistory,
+                { timestamp, action: 'proceed', reason },
+            ],
+        };
+    }
+    return {
+        ...state,
+        state: 'IDLE',
+        iteration: 0,
+        prevIssueCount: null,
+        retryCount: 0,
+        conflictCount: 0,
+        previousConflictProperty: null,
+        pendingConflict: null,
+        openFindingIds: [],
+        round1Findings: [],
+        activeFindings: [],
+        recurrenceMap: {},
+        backlogFindings: [],
+        escalationReason: null,
+        failureReason: null,
+        failedStep: null,
+        arbitrationHistory: [
+            ...state.arbitrationHistory,
+            { timestamp, action: 'adjust', reason },
+        ],
+    };
+}
+function recordAuditViolation(state, violations) {
+    if (state.state === 'CONVERGED' || state.state === 'ESCALATED_PROCEEDED') {
+        throw new Error(`Cannot recordAuditViolation from terminal state ${state.state}`);
+    }
+    return {
+        ...state,
+        state: 'ESCALATED',
+        escalationReason: `Write-role audit violation: ${violations.join('; ')}`,
+    };
+}

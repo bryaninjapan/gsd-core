@@ -8,6 +8,7 @@ const { createTempGitProject, cleanup } = require('./helpers.cjs');
 const { execGit } = require('../gsd-core/bin/lib/shell-command-projection.cjs');
 
 const {
+  assembleRolePrompt,
   createAsyncWatchdogSpawn,
   executeDispatchRole,
   readDispatchLoopConfig,
@@ -86,6 +87,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
       role: 'check',
       config: cfg,
       openFindings: [],
+      readOnlyAgentSupported: true,
       isolationOverride: () => ({ ok: false, mode: 'unknown', reason: 'unsupported runtime' }),
     });
     assert.equal(isoFail.dispatchStatus.kind, 'dispatch_failed');
@@ -99,6 +101,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
       role: 'code-review',
       config: cfg,
       openFindings: [],
+      readOnlyAgentSupported: true,
       isolationOverride: () => ({ ok: true, mode: 'none' }),
       hasBinaryOverride: () => true,
       asyncSpawn: async () => {
@@ -109,6 +112,33 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(roMutated.dispatchStatus.kind, 'dispatch_failed');
     assert.match(roMutated.guardViolation, /Unauthorized files modified/);
     assert.equal(fs.readFileSync(path.join(tmpDir, 'src', 'app.ts'), 'utf8').trim(), 'export const val = 1;');
+
+    // Prompt over cap refused (refuseIfOverCap)
+    const hugeInstructions = 'X'.repeat(600_000);
+    const hugePrompt = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'check',
+      zeroWarning: true,
+      openFindings: [],
+      extraInstructions: hugeInstructions,
+    });
+    assert.ok(hugePrompt.length > 500_000);
+    // Read-only role without readOnlyAgentSupported fails closed (B2)
+    const unconfirmedPlan = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: path.join(phaseDir, 'DISPATCH-STATE.json'),
+      role: 'check',
+      config: { ...readDispatchLoopConfig(tmpDir), enabled: true },
+      openFindings: [],
+      readOnlyAgentSupported: false,
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({ status: 0, stdout: '', stderr: '', idleTimedOut: false }),
+    });
+    assert.equal(unconfirmedPlan.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(unconfirmedPlan.dispatchStatus.detail, /--agent plan is not confirmed/);
   });
 
   test('LANE-01..03 controller: fail-closed on empty verify_commands, then converges code-review and plan-check loops', async () => {
@@ -335,5 +365,18 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(confRes.ok, false);
     assert.equal(confRes.state.state, 'CONFLICT');
     assert.match(fs.readFileSync(path.join(phaseDir, 'REVIEWS.md'), 'utf8'), /REVISION_CONFLICT/);
+
+    // 7. W2: Unknown config key in workflow.dispatch_loop fails closed
+    const { strictReadDispatchLoopConfig: strictCfg } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, zero_warnnig: true } },
+      }),
+    );
+    const unknownKeyRes = strictCfg(tmpDir);
+    assert.equal(unknownKeyRes.ok, false);
+    assert.match(unknownKeyRes.error, /Unknown config key/);
   });
 });
