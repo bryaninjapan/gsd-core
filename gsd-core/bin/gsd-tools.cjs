@@ -5614,6 +5614,55 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
     return;
   }
 
+  if (sub === 'integration-contract') {
+    const entriesRel = typeof parsed.entries === 'string' ? parsed.entries.trim() : '';
+    if (!entriesRel) {
+      error('dispatch-loop integration-contract: --entries <relPath> is required');
+    }
+    const entriesPath = secLib.tryWithinRoot(entriesRel, cwd, secLib.PathAcceptance.RelativeOnly);
+    if (entriesPath === null) {
+      error(`dispatch-loop integration-contract: --entries escapes repoRoot: ${parsed.entries}`);
+    }
+    const fs = require('node:fs');
+    if (!fs.existsSync(entriesPath)) {
+      error(`dispatch-loop integration-contract: entries file not found: ${entriesRel}`);
+    }
+    let entries;
+    try {
+      entries = JSON.parse(fs.readFileSync(entriesPath, 'utf8'));
+    } catch (err) {
+      error(`dispatch-loop integration-contract: invalid JSON in ${entriesRel}: ${err.message}`);
+    }
+    if (!Array.isArray(entries)) {
+      error(`dispatch-loop integration-contract: ${entriesRel} must contain a JSON array`);
+    }
+    let requirementsPath;
+    if (typeof parsed.requirements === 'string' && parsed.requirements.trim()) {
+      requirementsPath = secLib.tryWithinRoot(parsed.requirements.trim(), cwd, secLib.PathAcceptance.RelativeOnly);
+      if (requirementsPath === null) {
+        error(`dispatch-loop integration-contract: --requirements escapes repoRoot: ${parsed.requirements}`);
+      }
+    }
+    let contractPath;
+    if (typeof parsed.contract === 'string' && parsed.contract.trim()) {
+      contractPath = secLib.tryWithinRoot(parsed.contract.trim(), cwd, secLib.PathAcceptance.RelativeOnly);
+      if (contractPath === null) {
+        error(`dispatch-loop integration-contract: --contract escapes repoRoot: ${parsed.contract}`);
+      }
+    }
+    const contractRes = intLib.buildIntegrationContract({
+      repoRoot: cwd,
+      entries,
+      ...(requirementsPath ? { requirementsPath } : {}),
+      ...(contractPath ? { contractPath } : {}),
+    });
+    if (!contractRes.ok) {
+      process.exitCode = 1;
+    }
+    output(contractRes, raw);
+    return;
+  }
+
   if (sub === 'integration-check') {
     const cfgRes = laneLib.strictReadDispatchLoopConfig(cwd);
     const model =

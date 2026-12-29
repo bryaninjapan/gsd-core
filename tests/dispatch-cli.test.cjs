@@ -271,22 +271,62 @@ describe('dispatch-cli (WIRE-01)', () => {
     assert.equal(lbBad.success, false);
     assert.match(lbBad.output, /missing trailing newline/);
 
-    // 4) integration-check fails closed on path traversal & missing contract
+    // 4) integration-contract & integration-check fail closed on traversal / missing inputs and generate contract
+    const contractNoEntries = await runGsdToolsAsync('dispatch-loop integration-contract', tmpDir);
+    assert.equal(contractNoEntries.success, false);
+    assert.match(contractNoEntries.error, /--entries <relPath> is required/);
+
+    const contractTrav = await runGsdToolsAsync('dispatch-loop integration-contract --entries ../evil.json', tmpDir);
+    assert.equal(contractTrav.success, false);
+    assert.match(contractTrav.error, /escapes repoRoot/);
+
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'REQUIREMENTS.md'),
+      '# Requirements\n\n- **DEBT-01**: Wire workflow\n\n## Traceability\n\n| Requirement | Phase | Status |\n|---|---|---|\n| DEBT-01 | Phase 4 | Complete |\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'contract-entries.json'),
+      JSON.stringify([
+        {
+          id: 'DEBT-01',
+          from: 'gsd-core/workflows/plan-phase.md',
+          to: 'gsd-core/bin/gsd-tools.cjs',
+          contract: 'workflow gate invokes dispatch-loop CLI',
+          evidence: 'gsd-core/bin/gsd-tools.cjs:5735',
+        },
+      ]),
+      'utf8',
+    );
+    const contractOk = await runGsdToolsAsync(
+      'dispatch-loop integration-contract --entries .planning/contract-entries.json',
+      tmpDir,
+    );
+    assert.equal(contractOk.success, true, contractOk.error || contractOk.output);
+    const contractParsed = JSON.parse(contractOk.output);
+    assert.equal(contractParsed.ok, true);
+    assert.equal(fs.existsSync(path.join(tmpDir, '.planning', 'INTEGRATION-CONTRACT.json')), true);
+
     const intTrav = await runGsdToolsAsync('dispatch-loop integration-check --contract ../evil.json', tmpDir);
     assert.equal(intTrav.success, false);
     assert.match(intTrav.error, /escapes repoRoot/);
 
     fs.mkdirSync(path.join(tmpDir, 'agents'), { recursive: true });
     fs.writeFileSync(path.join(tmpDir, 'agents', 'gsd-integration-checker.md'), '# Checker\n');
-    const intMissing = await runGsdToolsAsync('dispatch-loop integration-check', tmpDir);
+    const intMissing = await runGsdToolsAsync(
+      'dispatch-loop integration-check --contract .planning/missing-contract.json',
+      tmpDir,
+    );
     assert.equal(intMissing.success, false);
     assert.match(intMissing.error, /Missing integration contract/);
 
-    // 5) audit-milestone.md wires logbook-audit
+    // 5) audit-milestone.md wires logbook-audit, integration-contract, and integration-check
     const auditWf = fs.readFileSync(
       path.resolve(__dirname, '..', 'gsd-core', 'workflows', 'audit-milestone.md'),
       'utf8',
     );
     assert.match(auditWf, /dispatch-loop logbook-audit/);
+    assert.match(auditWf, /dispatch-loop integration-contract/);
+    assert.match(auditWf, /dispatch-loop integration-check/);
   });
 });
