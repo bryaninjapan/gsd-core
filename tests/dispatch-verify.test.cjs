@@ -117,6 +117,33 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     assert.equal(fs.readFileSync(configPath, 'utf8'), '{"verify_commands":["npm test"]}\n');
     assert.equal(fs.readFileSync(path.join(tmpDir, 'README.md'), 'utf8').replace(/\r\n/g, '\n'), 'init\n');
     assert.equal(fs.existsSync(path.join(tmpDir, 'newdir')), false);
+
+    // Regression: realpath-differing repoRoot (macOS /var -> /private/var symlink) still removes empty untracked dirs
+    const os = require('node:os');
+    const linkParent = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-sym-'));
+    const linkRoot = path.join(linkParent, 'repo-link');
+    try {
+      let linked = false;
+      try {
+        fs.symlinkSync(tmpDir, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
+        linked = true;
+      } catch (err) {
+        if (!(process.platform === 'win32' && err && err.code === 'EPERM')) throw err;
+      }
+      if (linked) {
+        const symPrep = prepareWriteRoleGuard(linkRoot, { maxFixerFiles: 1, allowAnyPath: true });
+        assert.equal(symPrep.ok, true, symPrep.error);
+        fs.mkdirSync(path.join(linkRoot, 'symdir', 'nested'), { recursive: true });
+        fs.writeFileSync(path.join(linkRoot, 'symdir', 'nested', 'a.ts'), 'x\n');
+        fs.writeFileSync(path.join(linkRoot, 'symdir', 'nested', 'b.ts'), 'y\n');
+        const symAudit = auditWriteRoleRound(symPrep.guard);
+        assert.equal(symAudit.ok, false);
+        assert.equal(symAudit.reverted, true);
+        assert.equal(fs.existsSync(path.join(tmpDir, 'symdir')), false);
+      }
+    } finally {
+      cleanup(linkParent);
+    }
   });
 
   test('LOOP-06: enforces allowedPaths and supports multi-round expectedDirtyFiles without false dirty-tree refusal', () => {

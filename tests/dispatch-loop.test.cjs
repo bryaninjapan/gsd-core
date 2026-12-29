@@ -406,12 +406,84 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
       { ...saved, verifyDirtyFiles: [123] },
       { ...saved, forcedRuns: [{ timestamp: '2026-12-29T00:00:00Z', mode: 'plan-check', reason: '' }] },
       { ...saved, opencodeSessions: [{ round: 1, role: 'check', sessionId: '', timestamp: '2026-12-29T00:00:00Z' }] },
+      { ...saved, version: 2 },
+      { ...saved, mode: 'other' },
+      { ...saved, state: 'UNKNOWN' },
+      { ...saved, zeroWarning: 'true' },
+      { ...saved, autoMode: 'false' },
+      { ...saved, iteration: -1 },
+      { ...saved, maxRounds: 0 },
+      { ...saved, retryCount: -1 },
+      { ...saved, maxTotalRetries: -1 },
+      { ...saved, conflictCount: -1 },
+      { ...saved, failedStep: 'OTHER' },
+      { ...saved, prevIssueCount: -1 },
+      { ...saved, recurrenceMap: { A: 0 } },
+      { ...saved, openFindingIds: [42] },
+      { ...saved, stateSeq: 0 },
+      { ...saved, verifySkipped: true, verify_skipped: false },
+      { ...saved, configSnapshot: { verifyCommands: 'bad', allowEmptyVerify: true, maxFixerFiles: 1 } },
     ];
     for (let idx = 0; idx < corruptCases.length; idx += 1) {
       const badPath = path.join(tmpDir, `corrupt-${idx}.json`);
       fs.writeFileSync(badPath, JSON.stringify(corruptCases[idx]));
       assert.equal(loadDispatchStateStrict(badPath).status, 'corrupt', `corrupt case ${idx} should fail strict load`);
     }
+
+    // GATE-01 mutation hardening: lock steal on dead PID, lock contention on live PID, invalid state transitions, conflict slots
+    const {
+      recordAuditViolation,
+      resolveEscalation,
+      resolveConflict,
+      upsertConflictSlot,
+      countOpenConflictsInSlot,
+    } = require('../gsd-core/bin/lib/dispatch/loop.cjs');
+    const lockTestPath = path.join(tmpDir, 'lock-test.json');
+    const staleLockPath = `${lockTestPath}.lock`;
+    fs.writeFileSync(staleLockPath, '99999999:0:dead\n');
+    const oldMtime = new Date(Date.now() - 60_000);
+    fs.utimesSync(staleLockPath, oldMtime, oldMtime);
+    const savedStale = saveDispatchState(lockTestPath, createInitialLoopState('plan-check'));
+    assert.equal(savedStale.stateSeq, 1);
+    assert.equal(fs.existsSync(staleLockPath), false);
+
+    // Corrupt state refuses saveDispatchState
+    const corruptTarget = path.join(tmpDir, 'corrupt-target.json');
+    fs.writeFileSync(corruptTarget, '{bad json');
+    assert.throws(() => saveDispatchState(corruptTarget, createInitialLoopState('plan-check')), /Refusing to overwrite corrupt state/);
+
+    // Invalid state transition guards & resolveConflict/resolveEscalation/recordAuditViolation
+    const initSt2 = createInitialLoopState('code-review');
+    assert.throws(() => evaluateRound(initSt2, []), /Cannot evaluateRound/);
+    assert.throws(() => recordCheckOutcome(initSt2, { kind: 'ok', slug: 'opencode' }), /Cannot recordCheckOutcome/);
+    assert.throws(() => recordRevisionOutcome(initSt2, { kind: 'revised' }), /Cannot recordRevisionOutcome/);
+    assert.throws(() => retryFailedStep(initSt2, 'CHECKING'), /Cannot retryFailedStep/);
+    const auditEsc = recordAuditViolation(startLoop(initSt2), ['touched STATE.md']);
+    assert.equal(auditEsc.state, 'ESCALATED');
+    assert.match(auditEsc.escalationReason, /touched STATE\.md/);
+    const procEsc = resolveEscalation(auditEsc, 'proceed', 'User override');
+    assert.equal(procEsc.state, 'ESCALATED_PROCEEDED');
+    assert.equal(procEsc.arbitrationHistory.at(-1).action, 'proceed');
+    const adjEsc = resolveEscalation(auditEsc, 'adjust', 'Fix more');
+    assert.equal(adjEsc.state, 'IDLE');
+    assert.equal(adjEsc.iteration, 0);
+    assert.equal(adjEsc.maxRounds, auditEsc.maxRounds);
+
+    const conflictObj = {
+      dimension: 'scope',
+      target: '05-01',
+      requiredProperty: 'Prop Z',
+      conflictsWith: 'D-99',
+      alternatives: 'Keep D-99',
+    };
+    const slotMd = upsertConflictSlot('# Reviews\n', conflictObj);
+    assert.equal(countOpenConflictsInSlot(slotMd), 1);
+    const slotMd2 = upsertConflictSlot(slotMd, conflictObj);
+    assert.equal(countOpenConflictsInSlot(slotMd2), 1);
+    const confSt = { ...startLoop(initSt2), state: 'CONFLICT', pendingConflict: conflictObj };
+    const resolvedConf = resolveConflict(confSt, 'Keep D-99');
+    assert.equal(resolvedConf.state, 'REVISING');
+    assert.equal(resolvedConf.pendingConflict, null);
 
     const validExtraPath = path.join(tmpDir, 'valid-extra.json');
     fs.writeFileSync(

@@ -592,5 +592,81 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(mismatchRes.state.state, 'ESCALATED');
     assert.match(mismatchRes.error, /verify\/fixer config mismatch/);
     fs.writeFileSync(cfgPath, JSON.stringify(origCfg));
+
+    // GATE-01 mutation hardening for dispatch/lane.cjs no-cov paths:
+    // 1. probeOpenCodeReadOnly missing binary branch
+    const { probeOpenCodeReadOnly } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
+    const missingProbe = probeOpenCodeReadOnly('nonexistent-opencode-binary-xyz-999');
+    assert.equal(missingProbe.available, false);
+    assert.equal(missingProbe.readOnlyAgentSupported, false);
+    assert.ok(missingProbe.detail.length > 0);
+
+    // 2. createAsyncWatchdogSpawn real child success & non-zero exit
+    const wdSpawn = createAsyncWatchdogSpawn({ idleTimeoutMs: 5000, pollIntervalMs: 200, totalTimeoutMs: 5000 });
+    const wdOk = await wdSpawn(process.execPath, ['-e', 'console.log("wd-ok")'], { cwd: tmpDir });
+    assert.equal(wdOk.status, 0);
+    assert.equal(wdOk.idleTimedOut, false);
+    assert.match(wdOk.stdout, /wd-ok/);
+    const wdErr = await wdSpawn(process.execPath, ['-e', 'process.exit(4)'], { cwd: tmpDir });
+    assert.equal(wdErr.status, 4);
+
+    // 3. resolveDispatchIsolationOrAbort without override (queries gsd-tools.cjs)
+    const realIso = resolveDispatchIsolationOrAbort(tmpDir);
+    assert.equal(typeof realIso.ok, 'boolean');
+
+    // 4. Write-role guardViolation when worker touches forbidden file during code-fixer
+    const phase05Dir = path.join(tmpDir, '.planning', 'phases', '05-guard-test');
+    fs.mkdirSync(phase05Dir, { recursive: true });
+    fs.writeFileSync(path.join(phase05Dir, '05-01-PLAN.md'), '---\nphase: 05-guard-test\nplan: 01\n---\n');
+    const badWriteRes = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir: phase05Dir,
+      stateFilePath: path.join(phase05Dir, 'DISPATCH-STATE.json'),
+      role: 'code-fixer',
+      config: { ...readDispatchLoopConfig(tmpDir), enabled: true },
+      openFindings: [{ id: 'CR-1', sourceKind: 'code', severity: 'critical', preDowngradeSeverity: 'critical', downgraded: false, dimension: 'code-review', description: 'src/ok.ts:1 fix', evidenceFile: 'src/ok.ts', evidenceLine: 1, recurrence: 1, disposition: 'open', driftDetected: false, driftFields: [] }],
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        fs.writeFileSync(path.join(tmpDir, 'FORBIDDEN.txt'), 'nope\n');
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: 'fixed' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(badWriteRes.dispatchStatus.kind, 'dispatch_failed');
+    assert.ok(badWriteRes.guardViolation);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'FORBIDDEN.txt')), false);
+
+    // 5. allow_empty_verify: true sets verifySkipped = true in controller
+    const skipDir = path.join(tmpDir, '.planning', 'phases', '95-skip-verify');
+    fs.mkdirSync(skipDir, { recursive: true });
+    fs.writeFileSync(path.join(skipDir, '05-01-PLAN.md'), '---\nphase: 95-skip-verify\nplan: 01\n---\n');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...origCfg,
+        workflow: { dispatch_loop: { ...origCfg.workflow.dispatch_loop, enabled: true, allow_empty_verify: true, verify_commands: [] } },
+      }),
+    );
+    const skipRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: skipDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+        stderr: '',
+        idleTimedOut: false,
+      }),
+    });
+    assert.equal(skipRes.ok, true);
+    assert.equal(skipRes.verifySkipped, true);
+    fs.writeFileSync(cfgPath, JSON.stringify(origCfg));
   });
 });

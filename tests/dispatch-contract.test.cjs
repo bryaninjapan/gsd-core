@@ -524,4 +524,174 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
       cleanup(histPhaseDir);
     }
   });
+
+  test('GATE-01 mutation hardening: contract severity, counts, evidence hooks, and parser boundaries', () => {
+    const {
+      normalizeSeverity,
+      aggregateSeverityCounts,
+      mapLaneOutcomeToDispatchStatus,
+      parseCheckOutput,
+      parsePlanIssuesToFindings,
+      parseCurrentReviewFindings,
+      deduplicateCrossFormatFindings,
+      verifyFindingEvidence,
+    } = require('../gsd-core/bin/lib/dispatch/contract.cjs');
+
+    // Every normalizeSeverity branch
+    for (const term of ['CRITICAL', 'BLOCKER']) {
+      const r = normalizeSeverity(term);
+      assert.equal(r.severity, 'critical');
+      assert.equal(r.drifted, false);
+    }
+    assert.equal(normalizeSeverity('HIGH').drifted, true);
+    assert.equal(normalizeSeverity('WARNING').severity, 'warning');
+    assert.equal(normalizeSeverity('INFO').severity, 'info');
+    assert.deepEqual(normalizeSeverity('', 'CR'), { severity: 'critical', drifted: false, rawTerm: '' });
+    assert.deepEqual(normalizeSeverity('', 'BL'), { severity: 'critical', drifted: false, rawTerm: '' });
+    assert.deepEqual(normalizeSeverity('', 'WR'), { severity: 'warning', drifted: false, rawTerm: '' });
+    assert.deepEqual(normalizeSeverity('', 'IN'), { severity: 'info', drifted: false, rawTerm: '' });
+    assert.deepEqual(normalizeSeverity('', undefined), { severity: null, drifted: false, rawTerm: '' });
+
+    // aggregateSeverityCounts exact totals
+    const counts = aggregateSeverityCounts([
+      makeFinding({ id: 'C1', severity: 'critical', preDowngradeSeverity: 'critical', driftDetected: true }),
+      makeFinding({ id: 'W1', severity: 'warning', preDowngradeSeverity: 'critical', driftDetected: false }),
+      makeFinding({ id: 'I1', severity: 'info', preDowngradeSeverity: 'warning', driftDetected: true }),
+    ]);
+    assert.equal(counts.criticalCount, 1);
+    assert.equal(counts.warningCount, 1);
+    assert.equal(counts.infoCount, 1);
+    assert.equal(counts.preDowngrade.criticalCount, 2);
+    assert.equal(counts.preDowngrade.warningCount, 1);
+    assert.equal(counts.driftCount, 2);
+
+    // mapLaneOutcomeToDispatchStatus exact errorCode/status/reason/detail
+    const stTimeout = mapLaneOutcomeToDispatchStatus(
+      { stubbed: true, reason: 'runner_failed', reviewPath: '/tmp/r.md' },
+      { status: null, errorCode: 'ETIMEDOUT', idleTimedOut: false, reviewText: '' },
+    );
+    assert.equal(stTimeout.kind, 'dispatch_failed');
+    assert.equal(stTimeout.reason, 'timeout');
+    assert.ok(stTimeout.detail.length > 0);
+    assert.equal(stTimeout.reviewPath, '/tmp/r.md');
+
+    const stIdle = mapLaneOutcomeToDispatchStatus(
+      { stubbed: true, reason: 'idle' },
+      { status: 1, idleTimedOut: true, reviewText: '' },
+    );
+    assert.equal(stIdle.kind, 'dispatch_failed');
+    assert.equal(stIdle.reason, 'idle_timeout');
+
+    const stExit = mapLaneOutcomeToDispatchStatus(
+      { ok: true, stubbed: true },
+      { status: 2, idleTimedOut: false, reviewText: 'err' },
+    );
+    assert.equal(stExit.kind, 'dispatch_failed');
+    assert.equal(stExit.reason, 'non_zero_exit');
+
+    const stMissingReview = mapLaneOutcomeToDispatchStatus(
+      { ok: false, stubbed: false, reviewPath: '/tmp/nonexistent-review-xyz.md' },
+      { status: 0, idleTimedOut: false, reviewText: 'err' },
+    );
+    assert.equal(stMissingReview.kind, 'dispatch_failed');
+    assert.equal(stMissingReview.reason, 'unavailable');
+
+    // parseCheckOutput full shape assertions (kills ok:false & findings:['Stryker'] mutants)
+    for (const [mode, txt] of [
+      ['plan-check', '## Result\nVERIFICATION PASSED\n'],
+      ['plan-check', '## Result\nNO ISSUES FOUND.\n'],
+      ['plan-check', '## Result\n0 ISSUES\n'],
+      ['plan-check', '<!-- note -->\nstatus: clean\n'],
+      ['code-review', '## Summary\nCLEAN\n'],
+      ['code-review', '## Summary\nLGTM\n'],
+      ['code-review', 'status: passed\n'],
+    ]) {
+      const res = parseCheckOutput(mode, txt);
+      assert.equal(res.ok, true, `expected ok for ${mode}: ${txt}`);
+      assert.equal(res.explicitPass, true);
+      assert.deepEqual(res.findings, []);
+    }
+
+    for (const [mode, txt] of [
+      ['plan-check', '   '],
+      ['plan-check', '## Result\nNOT YET PASSED\n'],
+      ['plan-check', '## Result\nNEVER PASSED\n'],
+      ['plan-check', '## Result\nPASSED\nSTILL BROKEN\n'],
+      ['plan-check', '## Result\nPASSED\nNO LONGER works\n'],
+      ['plan-check', '## Result\nPASSED\nUNRESOLVED\n'],
+      ['plan-check', '\t## Result\n\tPASSED\n'],
+      ['code-review', '## Summary\nCLEAN\nFAILED check\n'],
+      ['code-review', '## Summary\nPASSED? No\n'],
+    ]) {
+      const res = parseCheckOutput(mode, txt);
+      assert.equal(res.ok, false, `expected fail for ${mode}: ${txt}`);
+      assert.equal(res.reason, 'unparseable_output');
+      assert.ok(typeof res.detail === 'string' && res.detail.length > 0);
+    }
+
+    // parsePlanIssuesToFindings multiple items, bracketed & alias keys, ## Other termination
+    const multiPlan = parsePlanIssuesToFindings([
+      '## Issues',
+      '- [WARNING] Missing check detail',
+      '  plan: "05-01"',
+      '  task: Task 1',
+      '  required_property: Prop 1',
+      '- id: BL-99',
+      '  level: BLOCKER',
+      '  issue: Broken link',
+      '## Notes',
+      '- [BLOCKER] Should not parse outside ## Issues',
+    ].join('\n'));
+    assert.equal(multiPlan.length, 2);
+    assert.equal(multiPlan[0].severity, 'warning');
+    assert.equal(multiPlan[0].plan, '05-01');
+    assert.equal(multiPlan[0].task, 'Task 1');
+    assert.equal(multiPlan[0].requiredProperty, 'Prop 1');
+    assert.equal(multiPlan[1].id, 'BL-99');
+    assert.equal(multiPlan[1].severity, 'critical');
+    assert.equal(multiPlan[1].description, 'Broken link');
+
+    // parseCurrentReviewFindings title-only & section boundary
+    const revParsed = parseCurrentReviewFindings([
+      '### CR-11: Title only critical',
+      '## Summary',
+      'Ignored body after section change',
+      '### WR-12: Body warning',
+      'src/a.ts:4 fix null',
+    ].join('\n'));
+    assert.equal(revParsed.length, 2);
+    assert.equal(revParsed[0].id, 'CR-11');
+    assert.equal(revParsed[0].description, 'Title only critical');
+    assert.equal(revParsed[1].id, 'WR-12');
+
+    // verifyFindingEvidence custom hooks + line 0 + traversal rejection
+    const hookVerified = verifyFindingEvidence(
+      makeFinding({ id: 'CR-20', description: 'src/ok.ts:2 bad', evidenceFile: 'src/ok.ts', evidenceLine: 2 }),
+      {
+        fileExists: (p) => p === 'src/ok.ts',
+        readFileBounded: () => 'line1\nline2\nline3\n',
+      },
+    );
+    assert.equal(hookVerified.downgraded, false);
+    assert.equal(hookVerified.evidenceStatus, 'verified');
+
+    const hookOutOfRange = verifyFindingEvidence(
+      makeFinding({ id: 'CR-21', description: 'src/ok.ts:99 bad', evidenceFile: 'src/ok.ts', evidenceLine: 99 }),
+      {
+        fileExists: (p) => p === 'src/ok.ts',
+        readFileBounded: () => 'line1\nline2\n',
+      },
+    );
+    assert.equal(hookOutOfRange.downgraded, true);
+    assert.equal(hookOutOfRange.severity, 'warning');
+    assert.equal(hookOutOfRange.evidenceStatus, 'downgraded');
+
+    // deduplicateCrossFormatFindings same-ID merge
+    const d1 = makeFinding({ id: 'CR-50', severity: 'warning', preDowngradeSeverity: 'warning', evidenceFile: 'src/z.ts', dimension: 'sec' });
+    const d2 = makeFinding({ id: 'CR-50', severity: 'critical', preDowngradeSeverity: 'critical', evidenceFile: 'src/z.ts', dimension: 'sec', driftDetected: true });
+    const dMerged = deduplicateCrossFormatFindings([d1], [d2]);
+    assert.equal(dMerged.length, 1);
+    assert.equal(dMerged[0].severity, 'critical');
+    assert.equal(dMerged[0].driftDetected, true);
+  });
 });

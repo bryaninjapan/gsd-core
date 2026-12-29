@@ -544,9 +544,11 @@ function scopedRevertFiles(guard, targetFiles, untrackedFiles, violationsOut) {
             try {
                 if (node_fs_1.default.existsSync(safePath))
                     node_fs_1.default.unlinkSync(safePath);
-                const resolvedRoot = node_path_1.default.resolve(guard.repoRoot);
+                const resolvedRoot = node_fs_1.default.existsSync(guard.repoRoot)
+                    ? node_fs_1.default.realpathSync(guard.repoRoot)
+                    : node_path_1.default.resolve(guard.repoRoot);
                 let dir = node_path_1.default.dirname(safePath);
-                while (dir.length > resolvedRoot.length && dir.startsWith(resolvedRoot)) {
+                while (dir.length > resolvedRoot.length && dir.startsWith(`${resolvedRoot}${node_path_1.default.sep}`)) { // allow-handrolled-containment: ancestor-walk loop condition stopping at resolvedRoot
                     const entries = node_fs_1.default.readdirSync(dir);
                     if (entries.length > 0)
                         break;
