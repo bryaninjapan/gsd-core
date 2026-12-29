@@ -144,7 +144,7 @@ function runSingleVerifyCommandAsync(repoRoot, command, timeoutMs) {
                 stderr += chunk.toString('utf8');
         });
         child.on('error', (err) => finish(null, err.message));
-        child.on('close', (code) => finish(code, ''));
+        child.on('close', (code) => finish(timedOut ? null : code, timedOut ? 'verify command timed out' : ''));
         const timer = setTimeout(() => {
             timedOut = true;
             if (process.platform === 'win32' && typeof child.pid === 'number' && child.pid > 0) {

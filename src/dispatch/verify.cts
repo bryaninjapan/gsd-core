@@ -189,7 +189,9 @@ function runSingleVerifyCommandAsync(
       if (stderr.length < cap) stderr += chunk.toString('utf8');
     });
     child.on('error', (err) => finish(null, err.message));
-    child.on('close', (code) => finish(code, ''));
+    child.on('close', (code) =>
+      finish(timedOut ? null : code, timedOut ? 'verify command timed out' : ''),
+    );
 
     const timer = setTimeout(() => {
       timedOut = true;
