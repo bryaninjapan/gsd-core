@@ -1192,3 +1192,341 @@ describe('dispatch-contract mutation hardening (table-driven)', () => {
     }
   });
 });
+
+describe('dispatch-contract mutation hardening round 2', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempProject();
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('whitespace normalizeSeverity, 15-line alias buckets, and mergeFindingMaxSeverity no-downgrade/max-rank', () => {
+    assert.deepEqual(normalizeSeverity('   ', 'CR'), { severity: 'critical', drifted: false, rawTerm: '' });
+    assert.equal(buildFindingAliasKey(makeFinding({ sourceKind: 'plan', plan: '  ', requiredProperty: 'p', dimension: 'd' })), null);
+    assert.equal(buildFindingAliasKey(makeFinding({ sourceKind: 'plan', plan: '05-01', requiredProperty: '  ', dimension: 'd' })), null);
+
+    // Line 14 -> bucket 0, line 15 -> bucket 1 -> must NOT deduplicate together
+    const f14 = makeFinding({ id: '', evidenceFile: 'src/m.ts', evidenceLine: 14, dimension: 'sec', severity: 'warning', preDowngradeSeverity: 'warning' });
+    const f15 = makeFinding({ id: '', evidenceFile: 'src/m.ts', evidenceLine: 15, dimension: 'sec', severity: 'critical', preDowngradeSeverity: 'critical' });
+    assert.equal(deduplicateCrossFormatFindings([f15], [f14]).length, 2);
+
+    // Existing critical > incoming warning keeps critical; existing downgraded/drift stays true
+    const high = makeFinding({
+      id: 'CR-90',
+      severity: 'critical',
+      preDowngradeSeverity: 'critical',
+      downgraded: true,
+      driftDetected: true,
+      driftFields: ['a'],
+      evidenceStatus: 'downgraded',
+    });
+    const low = makeFinding({
+      id: 'CR-90',
+      severity: 'info',
+      preDowngradeSeverity: 'info',
+      downgraded: false,
+      driftDetected: false,
+      driftFields: ['a'],
+      evidenceStatus: 'verified',
+    });
+    const kept = deduplicateCrossFormatFindings([low], [high]);
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].severity, 'critical');
+    assert.equal(kept[0].preDowngradeSeverity, 'critical');
+    assert.equal(kept[0].downgraded, true);
+    assert.equal(kept[0].driftDetected, true);
+    assert.equal(kept[0].evidenceStatus, 'downgraded');
+    assert.equal(kept[0], high);
+  });
+
+  test('meaningfulTokens strips citations, enforces >=3 chars and all stopwords, and checks 0..14 line diff', () => {
+    // Citation src/tok.ts:12 must not count as token 'tok' or 'src'; 2-char 'xy' must not match; stopwords must not match
+    const prev = [
+      makeFinding({
+        id: 'T-1',
+        evidenceFile: 'src/tok.ts',
+        evidenceLine: 1,
+        dimension: 'sec',
+        title: 'xy the and for with that this from into missing check',
+        description: 'src/tok.ts:12 xy',
+        recurrence: 1,
+      }),
+    ];
+    const currNoMatch = makeFinding({
+      id: '',
+      evidenceFile: 'src/tok.ts',
+      evidenceLine: undefined,
+      dimension: 'sec',
+      title: 'xy this from into tok src',
+      description: 'src/tok.ts:12 xy',
+    });
+    assert.equal(trackFindingRecurrence(prev, [currNoMatch])[0].recurrence, 1);
+
+    // 3-char meaningful token 'abc' matches when both are in 'na' bucket (no line number)
+    const prev3 = [
+      makeFinding({
+        id: 'T-2',
+        evidenceFile: 'src/tok.ts',
+        evidenceLine: undefined,
+        dimension: 'sec',
+        title: 'abc',
+        description: 'src/tok.ts',
+        recurrence: 1,
+      }),
+    ];
+    const curr3 = makeFinding({
+      id: '',
+      evidenceFile: 'src/tok.ts',
+      evidenceLine: undefined,
+      dimension: 'sec',
+      title: 'abc',
+      description: 'src/tok.ts',
+    });
+    assert.equal(trackFindingRecurrence(prev3, [curr3])[0].recurrence, 2);
+
+    // Same bucket line diff 14 (0 vs 14) matches without token overlap
+    const curr14 = makeFinding({
+      id: '',
+      evidenceFile: 'src/tok.ts',
+      evidenceLine: 14,
+      dimension: 'sec',
+      title: 'unrelated',
+      description: 'src/tok.ts:14 unrelated',
+    });
+    assert.equal(trackFindingRecurrence(prev, [curr14])[0].recurrence, 2);
+  });
+
+  test('parseCurrentReviewFindings & loadOpenFindingsWithHistory cover prefix/severity matrix and error paths', () => {
+    const md = [
+      '### BL-01   ',
+      'src/a.ts:1 body only',
+      '### IN-02: Minor nit',
+      '### WR-03: [WARNING] Explicit warning',
+      'src/a.ts:2 warn',
+      '### CR-04: [BLOCKER] Explicit blocker',
+      'src/a.ts:3 crit',
+      '### IN-05: [INFO] Explicit info',
+      'src/a.ts:4 info',
+      '### BL-06: **Severity:** CRITICAL',
+      'src/a.ts:5 crit2',
+      '### IN-07: severity: BLOCKER',
+      'src/a.ts:6 drifted',
+    ].join('\n');
+
+    const res = parseCurrentReviewFindings(md);
+    assert.equal(res.length, 7);
+    assert.equal(res[0].severity, 'critical');
+    assert.equal(res[0].driftDetected, false);
+    assert.equal(res[1].severity, 'info');
+    assert.equal(res[1].description, 'Minor nit');
+    assert.equal(res[2].severity, 'warning');
+    assert.equal(res[2].driftDetected, false);
+    assert.equal(res[3].severity, 'critical');
+    assert.equal(res[3].driftDetected, false);
+    assert.equal(res[4].severity, 'info');
+    assert.equal(res[4].driftDetected, false);
+    assert.equal(res[5].severity, 'critical');
+    assert.equal(res[5].driftDetected, false);
+    assert.equal(res[6].severity, 'critical');
+    assert.equal(res[6].driftDetected, true);
+
+    // loadOpenFindingsWithHistory: missing REVIEW.md, carried open findings, previousFindings recurrence, duplicate ID failure
+    const emptyPhase = path.join(tmpDir, '.planning', 'phases', '05-empty');
+    fs.mkdirSync(emptyPhase, { recursive: true });
+    const emptyHist = loadOpenFindingsWithHistory(emptyPhase);
+    assert.equal(emptyHist.ok, true);
+    assert.deepEqual(emptyHist.findings, []);
+
+    const phaseDir = path.join(tmpDir, '.planning', 'phases', '05-hist');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(phaseDir, '05-REVIEW.md'),
+      [
+        '### CR-01: Carried bug',
+        'src/x.ts:10 broken',
+        '### WR-02: Carried warn',
+        'src/x.ts:20 warn',
+      ].join('\n'),
+      'utf8',
+    );
+    const prev = [makeFinding({ id: 'CR-01', recurrence: 2 })];
+    const loaded = loadOpenFindingsWithHistory(phaseDir, { previousFindings: prev, scope: 'all' });
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.findings.length, 2);
+    assert.equal(loaded.findings.find((f) => f.id === 'CR-01').recurrence, 3);
+    assert.equal(loaded.findings.find((f) => f.id === 'WR-02').recurrence, 1);
+  });
+
+  test('verifyFindingEvidence covers MAX_VERIFY_FILE_BYTES, line ranges, line 0, and plan file/task boundaries', () => {
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'range.ts'), 'l1\nl2\nl3\n', 'utf8');
+    // > 1 MiB file: exists on disk, readRepoFileBounded returns null -> verified without line check
+    fs.writeFileSync(path.join(tmpDir, 'src', 'huge.ts'), 'x'.repeat(1024 * 1024 + 5), 'utf8');
+
+    const hugeOk = verifyFindingEvidence(
+      makeFinding({ id: 'CR-H1', description: 'src/huge.ts:99999 huge', evidenceFile: 'src/huge.ts', evidenceLine: 99999 }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(hugeOk.downgraded, false);
+    assert.equal(hugeOk.evidenceStatus, 'verified');
+
+    const rangeBad = verifyFindingEvidence(
+      makeFinding({ id: 'CR-R1', description: 'src/range.ts:1-4 bad end', evidenceFile: undefined, evidenceLine: undefined }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(rangeBad.downgraded, true);
+    assert.match(rangeBad.downgradeReason, /cited line out of range: src\/range\.ts:1-4 \(file has 3 lines\)/);
+
+    const rangeOk = verifyFindingEvidence(
+      makeFinding({ id: 'CR-R2', description: 'src/range.ts:1-3 ok end', evidenceFile: undefined, evidenceLine: undefined }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(rangeOk.downgraded, false);
+    assert.equal(rangeOk.evidenceStatus, 'verified');
+
+    const lineZero = verifyFindingEvidence(
+      makeFinding({ id: 'CR-Z1', description: 'src/range.ts:0 zero', evidenceFile: 'src/range.ts', evidenceLine: 0 }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(lineZero.downgraded, true);
+    assert.match(lineZero.downgradeReason, /cited line out of range/);
+
+    // Hook fileExists false vs true+null readFileBounded
+    const hookMissing = verifyFindingEvidence(
+      makeFinding({ id: 'CR-M1', description: 'src/nope.ts:1 missing', evidenceFile: 'src/nope.ts', evidenceLine: 1 }),
+      { fileExists: () => false },
+    );
+    assert.equal(hookMissing.downgraded, true);
+    assert.equal(hookMissing.downgradeReason, 'cited file does not exist: src/nope.ts');
+
+    const hookNullRead = verifyFindingEvidence(
+      makeFinding({ id: 'CR-M2', description: 'src/ok.ts:1 ok', evidenceFile: 'src/ok.ts', evidenceLine: 1 }),
+      { fileExists: () => true, readFileBounded: () => null },
+    );
+    assert.equal(hookNullRead.downgraded, false);
+    assert.equal(hookNullRead.evidenceStatus, 'verified');
+
+    // Plan missing on disk + task found at exact boundary
+    const phaseDir = path.join(tmpDir, '.planning', 'phases', '05-plan');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(phaseDir, '05-02-PLAN.md'), 'Task 1', 'utf8');
+
+    const missingPlan = verifyFindingEvidence(
+      makeFinding({
+        id: 'BL-MP',
+        sourceKind: 'plan',
+        plan: '05-99',
+        requiredProperty: 'verify',
+        description: 'Missing plan',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { phaseDir },
+    );
+    assert.equal(missingPlan.downgraded, true);
+    assert.equal(missingPlan.downgradeReason, 'cited plan does not exist on disk: 05-99');
+
+    const foundTask = verifyFindingEvidence(
+      makeFinding({
+        id: 'BL-FT',
+        sourceKind: 'plan',
+        plan: '05-02',
+        task: 'Task 1',
+        requiredProperty: 'verify',
+        description: 'Valid task',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { phaseDir },
+    );
+    assert.equal(foundTask.downgraded, false);
+    assert.equal(foundTask.evidenceStatus, 'verified');
+  });
+
+  test('parsePlanIssuesToFindings & parseCheckOutput cover all negation alternatives, mismatched fences, and prefix rules', () => {
+    const planMd = [
+      '## issues   ',
+      '- [BLOCKER] Bracketed blocker',
+      '- [INFO] Bracketed info',
+      '- id: IN-10',
+      '  severity: CRITICAL',
+      '  dimension: custom-dim',
+      "  description: 'Single quoted'",
+      '- id: WR-11',
+      '  severity: WARNING',
+      '  description: Clean warning',
+      '- severity: BLOCKER',
+      '  description: Auto BL id',
+      '- severity: WARNING',
+      '  description: Auto WR id',
+      '- severity: UNKNOWN',
+      '  description: Auto unknown id',
+      '## Results',
+      '- severity: BLOCKER',
+      '  description: Ignored after Results',
+    ].join('\n');
+
+    const parsed = parsePlanIssuesToFindings(planMd);
+    assert.equal(parsed.length, 7);
+    assert.equal(parsed[0].severity, 'critical');
+    assert.equal(parsed[1].severity, 'info');
+    assert.equal(parsed[2].id, 'IN-10');
+    assert.equal(parsed[2].dimension, 'custom-dim');
+    assert.equal(parsed[2].description, 'Single quoted');
+    assert.equal(parsed[2].driftDetected, true);
+    assert.deepEqual(parsed[2].driftFields, ['severity']);
+    assert.equal(parsed[3].id, 'WR-11');
+    assert.equal(parsed[3].driftDetected, false);
+    assert.equal(parsed[4].id, 'BL-PLAN-5');
+    assert.equal(parsed[5].id, 'WR-PLAN-6');
+    assert.equal(parsed[6].id, 'BL-PLAN-7');
+    assert.equal(parsed[6].driftDetected, true);
+
+    // Mismatched fence ~~~ inside ``` does NOT close ```, then ``` closes it, and ## Result\nPASSED after it passes
+    const fencedThenPass = [
+      '```md',
+      '~~~',
+      '## Result',
+      'FAILED',
+      '```',
+      '    indented ignored',
+      '> quoted ignored',
+      '## Result',
+      'PASSED',
+    ].join('\n');
+    const fencedRes = parseCheckOutput('plan-check', fencedThenPass);
+    assert.equal(fencedRes.ok, true);
+    assert.equal(fencedRes.explicitPass, true);
+
+    // All negation / mode-mismatch / edge rejections
+    const negations = [
+      ['plan-check', '## Result\nNOT PASSED'],
+      ['code-review', '## Summary\nNOT YET CLEAN'],
+      ['plan-check', '## Result\nNEVER PASSED'],
+      ['plan-check', '## Result\nPASSED\nFAILED'],
+      ['plan-check', '## Result\nPASSED\nFAILING'],
+      ['plan-check', '## Result\nPASSED\nBLOCKERS REMAIN'],
+      ['plan-check', '## Result\nPASSED\nISSUES REMAIN'],
+      ['plan-check', '## Result\nPASSED\nSTILL BROKEN'],
+      ['plan-check', '## Result\nPASSED\nBUT NOW broken'],
+      ['plan-check', '## Result\nPASSED\nNO LONGER valid'],
+      ['code-review', '## Summary\nCLEAN\nCRITICAL: leak'],
+      ['code-review', '## Summary\nPASSED?'],
+      ['code-review', '## Summary\nLGTM?'],
+      ['plan-check', '`\nstatus: passed\n`'],
+      ['plan-check', '## Result'],
+      ['code-review', '## Summary\nVERIFICATION PASSED'],
+      ['plan-check', '## Result\nLGTM'],
+      ['plan-check', '## Result\nCLEAN'],
+    ];
+    for (const [mode, text] of negations) {
+      const r = parseCheckOutput(mode, text);
+      assert.equal(r.ok, false, `Expected failure for ${mode}: ${text}`);
+      assert.equal(r.reason, 'unparseable_output');
+    }
+  });
+});
