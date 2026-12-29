@@ -16,7 +16,7 @@ const {
   trackFindingRecurrence,
   loadOpenFindingsWithHistory,
   verifyFindingEvidence,
-} = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+} = require('../gsd-core/bin/lib/dispatch/contract.cjs');
 
 function makeFinding(overrides = {}) {
   return {
@@ -359,7 +359,7 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
       deduplicateCrossFormatFindings,
       verifyFindingEvidence,
       parsePlanIssuesToFindings,
-    } = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+    } = require('../gsd-core/bin/lib/dispatch/contract.cjs');
 
     const ledgerWarn = makeFinding({ id: 'CR-50', severity: 'warning', preDowngradeSeverity: 'warning' });
     const rawCrit = makeFinding({ id: 'CR-50', severity: 'critical', preDowngradeSeverity: 'critical' });
@@ -396,7 +396,7 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
       parsePlanIssuesToFindings,
       parseCurrentReviewFindings,
       deduplicateCrossFormatFindings,
-    } = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+    } = require('../gsd-core/bin/lib/dispatch/contract.cjs');
 
     const badPlan = parseCheckOutput('plan-check', 'Looks mostly okay to me.');
     assert.equal(badPlan.ok, false);
@@ -491,7 +491,7 @@ describe('dispatch-contract (CONT-01, CONT-02, CONT-03)', () => {
     const fs = require('node:fs');
     const os = require('node:os');
     const path = require('node:path');
-    const { loadOpenFindingsWithHistory } = require('../gsd-core/bin/lib/dispatch-contract.cjs');
+    const { loadOpenFindingsWithHistory } = require('../gsd-core/bin/lib/dispatch/contract.cjs');
     const histPhaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-hist-'));
     try {
       fs.writeFileSync(

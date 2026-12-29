@@ -2,9 +2,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import configLoader from './config-loader.cjs';
-import { resolveProjectContext } from './project-context.cjs';
-import scanPhasePlans from './plan-scan.cjs';
+import configLoader from '../config-loader.cjs';
+import { resolveProjectContext } from '../project-context.cjs';
+import scanPhasePlans from '../plan-scan.cjs';
 import {
   deduplicateCrossFormatFindings,
   loadOpenFindingsWithHistory,
@@ -14,7 +14,7 @@ import {
   type DispatchStatus,
   type LaneExecOutcome,
   type NormalizedFinding,
-} from './dispatch-contract.cjs';
+} from './contract.cjs';
 import {
   countOpenConflictsInSlot,
   createInitialLoopState,
@@ -31,7 +31,7 @@ import {
   type DispatchLoopState,
   type LoopMode,
   type RevisionConflict,
-} from './dispatch-loop.cjs';
+} from './loop.cjs';
 import {
   auditWriteRoleRound,
   detectPublicApiChanges,
@@ -40,12 +40,12 @@ import {
   revertWriteRoleGuard,
   runVerifyCommandsAsync,
   type WriteRoleGuard,
-} from './dispatch-verify.cjs';
-import { REVIEWER_LANES } from './review-lane-descriptor.cjs';
-import { applyPromptOverride, refuseIfOverCap, resolveLanePlan } from './review-lane-invocation.cjs';
-import { runLane, type LaneRunResult, type RunnerDeps, type SpawnOutcome } from './review-lane-runner.cjs';
-import { resolveExecutableBinary, retryRenameSync } from './shell-command-projection.cjs';
-import { readOnlyGitEnv } from './read-only-git-env.cjs';
+} from './verify.cjs';
+import { REVIEWER_LANES } from '../review-lane-descriptor.cjs';
+import { applyPromptOverride, refuseIfOverCap, resolveLanePlan } from '../review-lane-invocation.cjs';
+import { runLane, type LaneRunResult, type RunnerDeps, type SpawnOutcome } from '../review-lane-runner.cjs';
+import { resolveExecutableBinary, retryRenameSync } from '../shell-command-projection.cjs';
+import { readOnlyGitEnv } from '../read-only-git-env.cjs';
 
 export type DispatchRole = 'check' | 'revise' | 'code-review' | 'code-fixer';
 
@@ -489,8 +489,8 @@ export function createAsyncWatchdogSpawn(
 
 function resolveInstallRoot(repoRoot: string): string {
   const candidates = [
+    path.resolve(__dirname, '..', '..', '..', '..'),
     path.resolve(__dirname, '..', '..', '..'),
-    path.resolve(__dirname, '..', '..'),
     repoRoot,
   ];
   for (const c of candidates) {
@@ -623,7 +623,7 @@ export function resolveDispatchIsolationOrAbort(
     }
     return res;
   }
-  const selfToolsPath = path.resolve(__dirname, '..', 'gsd-tools.cjs');
+  const selfToolsPath = path.resolve(__dirname, '..', '..', 'gsd-tools.cjs');
   const repoToolsPath = path.join(repoRoot, 'gsd-core', 'bin', 'gsd-tools.cjs');
   const toolsPath = fs.existsSync(selfToolsPath) ? selfToolsPath : repoToolsPath;
   if (!fs.existsSync(toolsPath)) {
@@ -1501,7 +1501,10 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
       }
       if (state.state === 'FAILED') {
         if (state.failedStep === 'REVISING' && fs.existsSync(path.join(snapshotDir, 'manifest.json'))) {
-          const restored = restoreFromSnapshotDir(opts.repoRoot, snapshotDir);
+          const relStatePath = path.relative(opts.repoRoot, stateFilePath);
+          const restored = restoreFromSnapshotDir(opts.repoRoot, snapshotDir, {
+            excludeRelPaths: [relStatePath],
+          });
           if (!restored.ok) {
             state = {
               ...state,

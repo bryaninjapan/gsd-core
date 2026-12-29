@@ -34,7 +34,7 @@ describe('dispatch-cli (WIRE-01)', () => {
     assert.equal(parsedEmpty.found, false);
 
     const { createInitialLoopState, startLoop, recordCheckOutcome, evaluateRound, recordRevisionOutcome, saveDispatchState } =
-      require('../gsd-core/bin/lib/dispatch-loop.cjs');
+      require('../gsd-core/bin/lib/dispatch/loop.cjs');
 
     // Seed CONFLICT state and resolve via CLI
     let st = createInitialLoopState('plan-check', { maxRounds: 3 });
@@ -112,7 +112,7 @@ describe('dispatch-cli (WIRE-01)', () => {
 
     // Seed CONFLICT + REVIEWS.md and reject --slot traversal
     const { createInitialLoopState, startLoop, recordCheckOutcome, evaluateRound, recordRevisionOutcome, saveDispatchState } =
-      require('../gsd-core/bin/lib/dispatch-loop.cjs');
+      require('../gsd-core/bin/lib/dispatch/loop.cjs');
     let st = createInitialLoopState('plan-check', { maxRounds: 3 });
     st = startLoop(st);
     st = recordCheckOutcome(st, { kind: 'ok', slug: 'opencode' });
@@ -202,5 +202,7 @@ describe('dispatch-cli (WIRE-01)', () => {
     }
     const fixWf = fs.readFileSync(path.join(wfRoot, 'code-review-fix.md'), 'utf8');
     assert.ok(fixWf.indexOf('workflow.code_review') < fixWf.indexOf('dispatch-loop run'));
+    assert.match(fixWf, /malformed workflow\.code_review/);
+    assert.doesNotMatch(fixWf, /workflow\.code_review[^\n]*\|\|\s*echo\s+"true"/);
   });
 });

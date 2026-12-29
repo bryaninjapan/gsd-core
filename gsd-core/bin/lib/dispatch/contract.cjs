@@ -17,11 +17,11 @@ exports.parsePlanIssuesToFindings = parsePlanIssuesToFindings;
 exports.parseCheckOutput = parseCheckOutput;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
-const plan_scan_cjs_1 = __importDefault(require("./plan-scan.cjs"));
-const review_history_cjs_1 = require("./review-history.cjs");
-const review_lane_runner_cjs_1 = require("./review-lane-runner.cjs");
-const security_cjs_1 = require("./security.cjs");
-const pattern_cjs_1 = require("./pattern.cjs");
+const plan_scan_cjs_1 = __importDefault(require("../plan-scan.cjs"));
+const review_history_cjs_1 = require("../review-history.cjs");
+const review_lane_runner_cjs_1 = require("../review-lane-runner.cjs");
+const security_cjs_1 = require("../security.cjs");
+const pattern_cjs_1 = require("../pattern.cjs");
 const DRIFT_FIELD_NAMES = ['finding', 'affected_field', 'suggested_fix'];
 const DRIFT_SEVERITIES = new Set(['HIGH', 'MEDIUM', 'LOW']);
 const MAX_VERIFY_FILE_BYTES = 1024 * 1024;
@@ -741,6 +741,12 @@ function stripQuotedAndFencedLines(rawText) {
     }
     return kept.join('\n').trim();
 }
+/**
+ * Strict pass-marker check: strips ```/~~~ fences, 4-space/tab indented code blocks, and `>` blockquotes;
+ * rejects negated/contradictory prose; requires `## Result` (plan-check) or `## Summary` (code-review)
+ * immediately followed by standalone `VERIFICATION PASSED`, `PASSED`, `NO ISSUES`, `NO ISSUES FOUND`,
+ * `0 ISSUES` (plus `CLEAN`, `LGTM` for `code-review`), or unquoted/unfenced `status: passed|clean`.
+ */
 function hasExplicitPassMarker(mode, rawText) {
     const cleaned = stripQuotedAndFencedLines(rawText);
     if (!cleaned)

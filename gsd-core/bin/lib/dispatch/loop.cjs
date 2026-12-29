@@ -21,8 +21,8 @@ exports.resolveEscalation = resolveEscalation;
 exports.recordAuditViolation = recordAuditViolation;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
-const dispatch_contract_cjs_1 = require("./dispatch-contract.cjs");
-const shell_command_projection_cjs_1 = require("./shell-command-projection.cjs");
+const contract_cjs_1 = require("./contract.cjs");
+const shell_command_projection_cjs_1 = require("../shell-command-projection.cjs");
 exports.MAX_DISPATCH_ROUNDS = 10;
 const DEFAULT_CONFIG = {
     maxRounds: 3,
@@ -99,6 +99,20 @@ function isArbitrationEntryShape(v) {
         VALID_ARBITRATION_ACTIONS.has(e.action) &&
         typeof e.reason === 'string' &&
         (e.resolution === undefined || typeof e.resolution === 'string'));
+}
+function isOpenCodeSessionShape(v) {
+    if (!v || typeof v !== 'object')
+        return false;
+    const s = v;
+    return (typeof s.round === 'number' &&
+        Number.isInteger(s.round) &&
+        s.round >= 0 &&
+        typeof s.role === 'string' &&
+        s.role.trim().length > 0 &&
+        typeof s.sessionId === 'string' &&
+        s.sessionId.trim().length > 0 &&
+        typeof s.timestamp === 'string' &&
+        s.timestamp.trim().length > 0);
 }
 function isForcedRunShape(v) {
     if (!v || typeof v !== 'object')
@@ -184,6 +198,8 @@ function loadDispatchStateStrict(stateFilePath) {
                 !parsed.verifyDirtyFiles.every((p) => typeof p === 'string'))) ||
         (parsed.forcedRuns !== undefined &&
             (!Array.isArray(parsed.forcedRuns) || !parsed.forcedRuns.every(isForcedRunShape))) ||
+        (parsed.opencodeSessions !== undefined &&
+            (!Array.isArray(parsed.opencodeSessions) || !parsed.opencodeSessions.every(isOpenCodeSessionShape))) ||
         (parsed.configSnapshot !== undefined &&
             (!parsed.configSnapshot ||
                 typeof parsed.configSnapshot !== 'object' ||
@@ -357,11 +373,11 @@ function upsertConflictSlot(markdown, conflict) {
     return `${before}${header}\n${line}\n${after}`;
 }
 function matchesRound1Target(finding, round1) {
-    const alias = (0, dispatch_contract_cjs_1.buildFindingAliasKey)(finding);
+    const alias = (0, contract_cjs_1.buildFindingAliasKey)(finding);
     for (const r1 of round1) {
         if (finding.id && r1.id && finding.id === r1.id)
             return true;
-        const r1Alias = (0, dispatch_contract_cjs_1.buildFindingAliasKey)(r1);
+        const r1Alias = (0, contract_cjs_1.buildFindingAliasKey)(r1);
         if (alias && r1Alias && alias === r1Alias)
             return true;
         if (finding.sourceKind === 'plan' &&
@@ -495,15 +511,15 @@ function evaluateRound(state, rawFindings, opts = {}) {
     if (state.state !== 'EVALUATING') {
         throw new Error(`Cannot evaluateRound from state ${state.state}`);
     }
-    const dedupedRaw = (0, dispatch_contract_cjs_1.deduplicateCrossFormatFindings)(rawFindings, []);
+    const dedupedRaw = (0, contract_cjs_1.deduplicateCrossFormatFindings)(rawFindings, []);
     const tracked = state.iteration <= 1
         ? dedupedRaw.map((f) => ({ ...f, recurrence: f.recurrence || 1 }))
-        : (0, dispatch_contract_cjs_1.trackFindingRecurrence)(state.activeFindings, dedupedRaw);
+        : (0, contract_cjs_1.trackFindingRecurrence)(state.activeFindings, dedupedRaw);
     const recurrenceMap = { ...state.recurrenceMap };
     for (const f of tracked) {
         recurrenceMap[f.id] = f.recurrence;
     }
-    const allCounts = (0, dispatch_contract_cjs_1.aggregateSeverityCounts)(tracked);
+    const allCounts = (0, contract_cjs_1.aggregateSeverityCounts)(tracked);
     const { inScope, backlog } = filterClosedScopeFindings(tracked, {
         mode: state.mode,
         iteration: state.iteration,
@@ -511,10 +527,10 @@ function evaluateRound(state, rawFindings, opts = {}) {
         fixerDiffFiles: opts.fixerDiffFiles,
         planDiffFiles: opts.planDiffFiles,
     });
-    const counts = (0, dispatch_contract_cjs_1.aggregateSeverityCounts)(inScope);
+    const counts = (0, contract_cjs_1.aggregateSeverityCounts)(inScope);
     const openIds = inScope.map((f) => f.id);
     const nextRound1 = state.iteration <= 1 ? tracked : state.round1Findings;
-    const allBacklog = (0, dispatch_contract_cjs_1.deduplicateCrossFormatFindings)([...state.backlogFindings, ...backlog], []);
+    const allBacklog = (0, contract_cjs_1.deduplicateCrossFormatFindings)([...state.backlogFindings, ...backlog], []);
     if (allCounts.driftCount > 0) {
         return {
             ...state,

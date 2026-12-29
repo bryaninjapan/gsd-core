@@ -1,19 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import scanPhasePlans from './plan-scan.cjs';
-import type { FixScope, IdSeed, OpenFinding } from './review-history.cjs';
+import scanPhasePlans from '../plan-scan.cjs';
+import type { FixScope, IdSeed, OpenFinding } from '../review-history.cjs';
 import {
   checkReviewIds,
   computeIdSeed,
   computeOpenFindings,
-} from './review-history.cjs';
-import type { LaneRunResult } from './review-lane-runner.cjs';
+} from '../review-history.cjs';
+import type { LaneRunResult } from '../review-lane-runner.cjs';
 import {
   extractCitations,
   stampUngroundedReview,
-} from './review-lane-runner.cjs';
-import { tryWithinRoot, PathAcceptance } from './security.cjs';
-import { escapeRegex } from './pattern.cjs';
+} from '../review-lane-runner.cjs';
+import { tryWithinRoot, PathAcceptance } from '../security.cjs';
+import { escapeRegex } from '../pattern.cjs';
 
 export type CanonicalSeverity = 'critical' | 'warning' | 'info';
 
@@ -882,6 +882,12 @@ function stripQuotedAndFencedLines(rawText: string): string {
   return kept.join('\n').trim();
 }
 
+/**
+ * Strict pass-marker check: strips ```/~~~ fences, 4-space/tab indented code blocks, and `>` blockquotes;
+ * rejects negated/contradictory prose; requires `## Result` (plan-check) or `## Summary` (code-review)
+ * immediately followed by standalone `VERIFICATION PASSED`, `PASSED`, `NO ISSUES`, `NO ISSUES FOUND`,
+ * `0 ISSUES` (plus `CLEAN`, `LGTM` for `code-review`), or unquoted/unfenced `status: passed|clean`.
+ */
 function hasExplicitPassMarker(mode: 'plan-check' | 'code-review', rawText: string): boolean {
   const cleaned = stripQuotedAndFencedLines(rawText);
   if (!cleaned) return false;

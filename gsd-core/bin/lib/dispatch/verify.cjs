@@ -17,9 +17,9 @@ const node_child_process_1 = require("node:child_process");
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
-const read_only_git_env_cjs_1 = require("./read-only-git-env.cjs");
-const security_cjs_1 = require("./security.cjs");
-const shell_command_projection_cjs_1 = require("./shell-command-projection.cjs");
+const read_only_git_env_cjs_1 = require("../read-only-git-env.cjs");
+const security_cjs_1 = require("../security.cjs");
+const shell_command_projection_cjs_1 = require("../shell-command-projection.cjs");
 exports.DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
 exports.DEFAULT_MAX_FIXER_FILES = 5;
 const MAX_OUTPUT_CHARS = 2000;
@@ -664,7 +664,8 @@ function detectPublicApiChanges(repoRoot, gitBefore, diffFiles, allowedApiFiles)
     };
 }
 /** Restore protected/baseline files from a persisted `snapshotDir` after a crash (pre-validated before any write). */
-function restoreFromSnapshotDir(repoRoot, snapshotDir) {
+function restoreFromSnapshotDir(repoRoot, snapshotDir, opts = {}) {
+    const excludedSet = new Set((opts.excludeRelPaths ?? []).map((p) => comparableRelPath(p)));
     const manifestPath = node_path_1.default.join(snapshotDir, 'manifest.json');
     try {
         const raw = node_fs_1.default.readFileSync(manifestPath, 'utf8');
@@ -709,6 +710,8 @@ function restoreFromSnapshotDir(repoRoot, snapshotDir) {
         const restored = [];
         try {
             for (const item of planned) {
+                if (excludedSet.has(comparableRelPath(item.relPath)))
+                    continue;
                 const hadPrev = node_fs_1.default.existsSync(item.targetPath);
                 const prevBuf = hadPrev ? node_fs_1.default.readFileSync(item.targetPath) : null;
                 if (item.existed && item.buf !== null) {

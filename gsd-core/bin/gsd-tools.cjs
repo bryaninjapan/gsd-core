@@ -5600,8 +5600,8 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
     error(`dispatch-loop: phase directory not found for phase ${phaseArg}`);
   }
   const statePath = nodePath.join(phaseDir, 'DISPATCH-STATE.json');
-  const loopLib = require('./lib/dispatch-loop.cjs');
-  const laneLib = require('./lib/dispatch-lane.cjs');
+  const loopLib = require('./lib/dispatch/loop.cjs');
+  const laneLib = require('./lib/dispatch/lane.cjs');
   const secLib = require('./lib/security.cjs');
 
   if (sub === 'status') {

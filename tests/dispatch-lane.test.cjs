@@ -13,7 +13,7 @@ const {
   executeDispatchRole,
   readDispatchLoopConfig,
   runDispatchLoopController,
-} = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+} = require('../gsd-core/bin/lib/dispatch/lane.cjs');
 
 // Distinct short idle-watchdog fixture for testing child hang detection without waiting 90s
 const TEST_IDLE_WATCHDOG_MS = 150;
@@ -273,7 +273,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
   });
 
   test('Phase 3 B3/B4/B5/W1/W2/W5: total timeout, unparseable output retry, corrupt state, enabled=false, conflict & verify_skipped', async () => {
-    const { strictReadDispatchLoopConfig } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+    const { strictReadDispatchLoopConfig } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
 
     // 1. Total timeout kills active output stream
     const totalWatchdog = createAsyncWatchdogSpawn({
@@ -399,7 +399,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     const {
       acquireControllerLock,
       strictReadDispatchLoopConfig: strictCfg,
-    } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+    } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
     fs.writeFileSync(
       cfgPath,
       JSON.stringify({
@@ -504,7 +504,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     fs.unlinkSync(lossLockPath);
 
     // DEBT-02: strictReadDispatchLoopConfig rejects non-object review, unknown review.*, and timeout > 600000
-    const { resolveDispatchIsolationOrAbort } = require('../gsd-core/bin/lib/dispatch-lane.cjs');
+    const { resolveDispatchIsolationOrAbort } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
     for (const badReview of [
       'bad',
       { unknown_key: true },
@@ -560,7 +560,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
       hasBinaryOverride: () => true,
       asyncSpawn: async () => ({
         status: 0,
-        stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+        stdout: `${JSON.stringify({ type: 'text', sessionID: 'ses_test_opencode_1', part: { text: '## Result\nPASSED\n' } })}\n`,
         stderr: '',
         idleTimedOut: false,
       }),
@@ -568,6 +568,8 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(forceRes.ok, true);
     assert.equal(forceRes.state.forcedRuns.length, 1);
     assert.equal(forceRes.state.forcedRuns[0].reason, 'debt-05-test');
+    assert.equal(forceRes.state.opencodeSessions.length, 1);
+    assert.equal(forceRes.state.opencodeSessions[0].sessionId, 'ses_test_opencode_1');
     assert.ok(Array.isArray(forceRes.state.roundBaselineDirtyFiles));
 
     // Resume mismatch on verifyCommands escalates fail-closed

@@ -539,11 +539,8 @@ export default tseslint.config(
       'gsd-core/bin/lib/workflow-fragments.cjs',
       // ADR-1671 Phase 5 (#2932): tsc-generated runtime artifact — lint the src/section-manifest.cts source.
       'gsd-core/bin/lib/section-manifest.cjs',
-      // tsc-generated runtime artifacts — lint the src/dispatch-*.cts sources.
-      'gsd-core/bin/lib/dispatch-contract.cjs',
-      'gsd-core/bin/lib/dispatch-loop.cjs',
-      'gsd-core/bin/lib/dispatch-verify.cjs',
-      'gsd-core/bin/lib/dispatch-lane.cjs',
+      // tsc-generated runtime artifacts — lint the src/dispatch/**/*.cts sources.
+      'gsd-core/bin/lib/dispatch/**/*.cjs',
       // #3477 follow-up: verbatim third-party artifact vendored so gsd-core/bin/**
       // carries zero external requires (installed trees have no node_modules).
       // See gsd-core/bin/lib/vendor/README.md; never lint/edit these by hand.

@@ -20,7 +20,7 @@ const {
   sanitizeConflictField,
   upsertConflictSlot,
   countOpenConflictsInSlot,
-} = require('../gsd-core/bin/lib/dispatch-loop.cjs');
+} = require('../gsd-core/bin/lib/dispatch/loop.cjs');
 
 function makeFinding(overrides = {}) {
   return {
@@ -405,6 +405,7 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
       { ...saved, roundBaselineDirtyFiles: [123] },
       { ...saved, verifyDirtyFiles: [123] },
       { ...saved, forcedRuns: [{ timestamp: '2026-12-29T00:00:00Z', mode: 'plan-check', reason: '' }] },
+      { ...saved, opencodeSessions: [{ round: 1, role: 'check', sessionId: '', timestamp: '2026-12-29T00:00:00Z' }] },
     ];
     for (let idx = 0; idx < corruptCases.length; idx += 1) {
       const badPath = path.join(tmpDir, `corrupt-${idx}.json`);

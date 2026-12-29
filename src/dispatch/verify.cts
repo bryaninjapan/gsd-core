@@ -2,10 +2,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { NormalizedFinding } from './dispatch-contract.cjs';
-import { readOnlyGitEnv } from './read-only-git-env.cjs';
-import { tryWithinRoot, PathAcceptance } from './security.cjs';
-import { execGit, isSpawnTimeout, retryRenameSync, toComparablePathKey } from './shell-command-projection.cjs';
+import type { NormalizedFinding } from './contract.cjs';
+import { readOnlyGitEnv } from '../read-only-git-env.cjs';
+import { tryWithinRoot, PathAcceptance } from '../security.cjs';
+import { execGit, isSpawnTimeout, retryRenameSync, toComparablePathKey } from '../shell-command-projection.cjs';
 
 export const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_FIXER_FILES = 5;
@@ -775,7 +775,9 @@ export function detectPublicApiChanges(
 export function restoreFromSnapshotDir(
   repoRoot: string,
   snapshotDir: string,
+  opts: { readonly excludeRelPaths?: readonly string[] } = {},
 ): { readonly ok: boolean; readonly restored: readonly string[] } {
+  const excludedSet = new Set((opts.excludeRelPaths ?? []).map((p) => comparableRelPath(p)));
   const manifestPath = path.join(snapshotDir, 'manifest.json');
   try {
     const raw = fs.readFileSync(manifestPath, 'utf8');
@@ -822,6 +824,7 @@ export function restoreFromSnapshotDir(
     const restored: string[] = [];
     try {
       for (const item of planned) {
+        if (excludedSet.has(comparableRelPath(item.relPath))) continue;
         const hadPrev = fs.existsSync(item.targetPath);
         const prevBuf = hadPrev ? fs.readFileSync(item.targetPath) : null;
         if (item.existed && item.buf !== null) {

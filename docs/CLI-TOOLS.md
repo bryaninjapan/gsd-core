@@ -1579,7 +1579,9 @@ node gsd-tools.cjs dispatch-loop resolve --phase <N> --action <proceed|adjust|co
 |---|---|
 | `run` | Validates `workflow.dispatch_loop` & `review` config fail-closed, acquires `DISPATCH-LOOP.lock` (atomic `rename-to-claim` stale recovery), snapshots `roundBaselineDirtyFiles` per round in `DISPATCH-STATE.json`, and runs up to `maxRounds` (`<= 10`). `--auto` enables automated mode; `--force` (with optional `--force-reason <text>`, default `manual-force-cli`) records a `{ timestamp, mode, reason }` audit entry in `forcedRuns`. Exits `0` only on `CONVERGED` (or `ESCALATED_PROCEEDED`); exits non-zero on `ESCALATED`, `CONFLICT`, `FAILED`, or ambiguous `--phase`. |
 | `status` | Reads `DISPATCH-STATE.json` strictly (`loadDispatchStateStrict`) and reports current `state`, `iteration`, `openFindingIds`, `backlogFindings`, `pendingConflict`, and `forcedRuns`. |
-| `resolve` | Resolves an `ESCALATED` (`--action proceed\|adjust`) or `CONFLICT` (`--action conflict --slot <key> --resolution <text>`) state. `--slot` must match an exact conflict slot key; missing or unknown `--slot` fails closed without silent fallback. |
+| `resolve` | Resolves an `ESCALATED` (`--action proceed\|adjust`) or `CONFLICT` (`--action conflict --slot <key> --resolution <text>`). `--slot` must match an exact conflict slot key; missing or unknown `--slot` fails closed without silent fallback. |
+
+Explicit pass-marker contract (`hasExplicitPassMarker`): strips ```` ``` ```` / `~~~` fences, 4-space/tab indented code blocks, and `>` blockquotes; rejects negated prose (`NOT PASSED`, `BLOCKERS REMAIN`, `CRITICAL:`, etc.); accepts only `## Result` (`plan-check`) or `## Summary` (`code-review`) immediately followed by standalone `VERIFICATION PASSED` / `PASSED` / `NO ISSUES` / `NO ISSUES FOUND` / `0 ISSUES` (plus `CLEAN` / `LGTM` for `code-review`), or unquoted/unfenced standalone `status: passed` / `status: clean` metadata.
 
 ---
 

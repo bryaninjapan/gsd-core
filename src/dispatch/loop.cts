@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DispatchStatus, NormalizedFinding } from './dispatch-contract.cjs';
+import type { DispatchStatus, NormalizedFinding } from './contract.cjs';
 import {
   aggregateSeverityCounts,
   buildFindingAliasKey,
   deduplicateCrossFormatFindings,
   trackFindingRecurrence,
-} from './dispatch-contract.cjs';
-import { retryRenameSync } from './shell-command-projection.cjs';
+} from './contract.cjs';
+import { retryRenameSync } from '../shell-command-projection.cjs';
 
 export type LoopStateName =
   | 'IDLE'
