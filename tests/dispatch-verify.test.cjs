@@ -2,17 +2,23 @@
 
 const { describe, test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createTempGitProject, cleanup } = require('./helpers.cjs');
+const { createTempProject, createTempGitProject, cleanup } = require('./helpers.cjs');
 
 // Distinct short-timeout fixture specifically for verifying runVerifyCommands timeout handling
 const SHORT_VERIFY_TIMEOUT_MS = 100;
 
 const {
   runVerifyCommands,
+  runVerifyCommandsAsync,
+  captureProtectedSnapshots,
+  auditAndRestoreProtectedSnapshots,
   prepareWriteRoleGuard,
   auditWriteRoleRound,
+  revertWriteRoleGuard,
+  detectPublicApiChanges,
   restoreFromSnapshotDir,
 } = require('../gsd-core/bin/lib/dispatch/verify.cjs');
 const { execGit } = require('../gsd-core/bin/lib/shell-command-projection.cjs');
@@ -288,6 +294,297 @@ describe('dispatch-verify (LOOP-05, LOOP-06)', () => {
     } finally {
       cleanup(rbRepo);
       cleanup(rbSnap);
+    }
+  });
+});
+
+describe('dispatch-verify mutation hardening round 1 (table-driven)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'init\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'const x = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    execGit(['rm', '-r', '--cached', '--ignore-unmatch', '.planning'], { cwd: tmpDir });
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('runVerifyCommands & runVerifyCommandsAsync cover empty, allowEmpty, truncation, silent fail, and timeout', async () => {
+    // Empty fail-closed vs allowEmpty
+    const syncEmpty = runVerifyCommands(tmpDir, ['   ', '']);
+    assert.equal(syncEmpty.passed, false);
+    assert.equal(syncEmpty.skipped, true);
+    assert.equal(syncEmpty.findings[0].id, 'VR-empty');
+    assert.match(syncEmpty.findings[0].description, /verify_commands is empty/);
+
+    const syncAllow = runVerifyCommands(tmpDir, ['  '], { allowEmpty: true });
+    assert.equal(syncAllow.passed, true);
+    assert.equal(syncAllow.skipped, true);
+    assert.deepEqual(syncAllow.findings, []);
+
+    const asyncEmpty = await runVerifyCommandsAsync(tmpDir, []);
+    assert.equal(asyncEmpty.passed, false);
+    assert.equal(asyncEmpty.skipped, true);
+    assert.equal(asyncEmpty.findings[0].id, 'VR-empty');
+
+    const asyncAllow = await runVerifyCommandsAsync(tmpDir, [''], { allowEmpty: true });
+    assert.equal(asyncAllow.passed, true);
+    assert.equal(asyncAllow.skipped, true);
+
+    // Silent fail (no stdout/stderr) + truncation (>2000 chars) + pass
+    const silentFail = runVerifyCommands(tmpDir, ['node -e "process.exit(2)"']);
+    assert.equal(silentFail.passed, false);
+    assert.equal(silentFail.results[0].exitCode, 2);
+    assert.match(silentFail.findings[0].description, /command failed \(exit-2\)/);
+
+    const asyncRes = await runVerifyCommandsAsync(tmpDir, [
+      'node -e "process.stdout.write(\'a\'.repeat(2500))"',
+      'node -e "process.stderr.write(\'err-msg\'); process.exit(3)"',
+    ]);
+    assert.equal(asyncRes.passed, false);
+    assert.equal(asyncRes.skipped, false);
+    assert.equal(asyncRes.results[0].passed, true);
+    assert.match(asyncRes.results[0].stdout, /\.\.\.\[truncated\]\.\.\./);
+    assert.equal(asyncRes.results[1].passed, false);
+    assert.equal(asyncRes.results[1].exitCode, 3);
+    assert.equal(asyncRes.results[1].stderr, 'err-msg');
+    assert.match(asyncRes.findings[0].title, /Verify command failed:/);
+
+    const asyncTimeout = await runVerifyCommandsAsync(
+      tmpDir,
+      ['node -e "setTimeout(() => {}, 5000)"'],
+      { timeoutMs: SHORT_VERIFY_TIMEOUT_MS },
+    );
+    assert.equal(asyncTimeout.passed, false);
+    assert.equal(asyncTimeout.results[0].timedOut, true);
+    assert.match(asyncTimeout.findings[0].description, /\(timeout\)/);
+  });
+
+  test('captureProtectedSnapshots & auditAndRestoreProtectedSnapshots cover escape, non-existent creation, and restore', () => {
+    assert.throws(
+      () => captureProtectedSnapshots(tmpDir, ['../outside.txt']),
+      /Protected path escapes repoRoot or is invalid/,
+    );
+
+    const targetExisting = '.planning/STATE.md';
+    const targetMissing = '.planning/NEW-SECRET.md';
+    fs.writeFileSync(path.join(tmpDir, targetExisting), 'original-state');
+
+    const snaps = captureProtectedSnapshots(tmpDir, [targetExisting, targetMissing]);
+    assert.equal(snaps[0].existed, true);
+    assert.equal(snaps[1].existed, false);
+
+    // No changes -> violated: false
+    const cleanAudit = auditAndRestoreProtectedSnapshots(tmpDir, snaps);
+    assert.equal(cleanAudit.violated, false);
+    assert.deepEqual(cleanAudit.modifiedPaths, []);
+
+    // Modify existing and create previously non-existent -> both flagged and reverted/unlinked
+    fs.writeFileSync(path.join(tmpDir, targetExisting), 'tampered');
+    fs.writeFileSync(path.join(tmpDir, targetMissing), 'created');
+    const dirtyAudit = auditAndRestoreProtectedSnapshots(tmpDir, snaps);
+    assert.equal(dirtyAudit.violated, true);
+    assert.deepEqual(dirtyAudit.modifiedPaths, [targetExisting, targetMissing]);
+    assert.equal(fs.readFileSync(path.join(tmpDir, targetExisting), 'utf8'), 'original-state');
+    assert.equal(fs.existsSync(path.join(tmpDir, targetMissing)), false);
+  });
+
+  test('prepareWriteRoleGuard, auditWriteRoleRound, and revertWriteRoleGuard cover fail-closed guards and reverts', () => {
+    // Missing allowedPaths without allowAnyPath -> fail-closed
+    const noAllowed = prepareWriteRoleGuard(tmpDir, {});
+    assert.equal(noAllowed.ok, false);
+    assert.match(noAllowed.error, /allowedPaths is required/);
+
+    // Unignored snapshotDir inside repoRoot -> fail-closed
+    const unignoredSnap = prepareWriteRoleGuard(tmpDir, {
+      allowAnyPath: true,
+      snapshotDir: path.join(tmpDir, 'unignored-snap'),
+    });
+    assert.equal(unignoredSnap.ok, false);
+    assert.match(unignoredSnap.error, /snapshotDir inside repoRoot must be gitignored/);
+
+    // extraProtectedPaths escaping repoRoot -> fail-closed
+    const badExtra = prepareWriteRoleGuard(tmpDir, {
+      allowAnyPath: true,
+      extraProtectedPaths: ['../escape.txt'],
+    });
+    assert.equal(badExtra.ok, false);
+    assert.match(badExtra.error, /escapes repoRoot/);
+
+    // Unexpected dirty file -> fail-closed
+    fs.writeFileSync(path.join(tmpDir, 'dirty.txt'), 'dirty');
+    const dirtyGuard = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true });
+    assert.equal(dirtyGuard.ok, false);
+    assert.match(dirtyGuard.error, /Working tree is not clean \(dirty\.txt\)/);
+
+    // Non-git dir -> git status failed
+    const nonGit = createTempProject();
+    try {
+      const ngRes = prepareWriteRoleGuard(nonGit, { allowAnyPath: true });
+      assert.equal(ngRes.ok, false);
+      assert.match(ngRes.error, /git status failed/);
+    } finally {
+      cleanup(nonGit);
+    }
+
+    // Expected dirty file + gitignored snapshotDir -> ok; deleting baseline dirty file triggers violation + restore
+    const okGuardRes = prepareWriteRoleGuard(tmpDir, {
+      allowedPaths: ['src/app.ts'],
+      expectedDirtyFiles: ['dirty.txt'],
+      snapshotDir: path.join(tmpDir, '.planning', 'snap'),
+      maxFixerFiles: 1,
+    });
+    assert.equal(okGuardRes.ok, true);
+    assert.equal(fs.existsSync(path.join(tmpDir, '.planning', 'snap', 'manifest.json')), true);
+
+    // Worker deletes baseline dirty.txt and creates nested untracked dir + modifies unauthorized README.md
+    fs.unlinkSync(path.join(tmpDir, 'dirty.txt'));
+    fs.mkdirSync(path.join(tmpDir, 'nested', 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'nested', 'sub', 'extra.ts'), 'x');
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'changed\n');
+
+    const audit = auditWriteRoleRound(okGuardRes.guard);
+    assert.equal(audit.ok, false);
+    assert.equal(audit.reverted, true);
+    assert.ok(audit.violations.some((v) => v.includes('Baseline dirty file deleted: dirty.txt')));
+    assert.ok(audit.violations.some((v) => v.includes('Diff file cap exceeded')));
+    assert.ok(audit.violations.some((v) => v.includes('Unauthorized files modified outside allowedPaths')));
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'dirty.txt'), 'utf8'), 'dirty');
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'README.md'), 'utf8').replace(/\r\n/g, '\n'), 'init\n');
+    assert.equal(fs.existsSync(path.join(tmpDir, 'nested')), false);
+
+    // Direct revertWriteRoleGuard restores tracked + deletes untracked while keeping baseline dirty.txt
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'const x = 999;\n');
+    fs.writeFileSync(path.join(tmpDir, 'temp-untracked.ts'), 'u');
+    assert.equal(revertWriteRoleGuard(okGuardRes.guard), true);
+    const restoredApp = fs.readFileSync(path.join(tmpDir, 'src', 'app.ts'), 'utf8');
+    assert.ok(restoredApp === 'const x = 1;\n' || restoredApp === 'const x = 1;\r\n');
+    assert.equal(fs.existsSync(path.join(tmpDir, 'temp-untracked.ts')), false);
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'dirty.txt'), 'utf8'), 'dirty');
+
+    // HEAD changed during round -> violation
+    fs.unlinkSync(path.join(tmpDir, 'dirty.txt'));
+    const cleanGuardRes = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true });
+    assert.equal(cleanGuardRes.ok, true);
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'committed\n');
+    assert.equal(execGit(['add', 'README.md'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'worker commit'], { cwd: tmpDir }).exitCode, 0);
+    const headAudit = auditWriteRoleRound(cleanGuardRes.guard);
+    assert.equal(headAudit.ok, false);
+    assert.ok(headAudit.violations.some((v) => v.includes('HEAD changed during round')));
+  });
+
+  test('detectPublicApiChanges covers non-code, allowedApiFiles, untracked, tracked export/module.exports, and non-git', () => {
+    const headBefore = execGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).stdout.trim();
+
+    // Non-code file with export text is ignored
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'export const x = 1;\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['README.md'], []), {
+      violated: false,
+      unauthorizedApiFiles: [],
+    });
+
+    // Untracked .ts without export -> ok; with export -> violated; in allowedApiFiles -> ok
+    fs.writeFileSync(path.join(tmpDir, 'src', 'internal.ts'), 'const helper = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'newpub.ts'), 'export function pub() {}\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/internal.ts'], []), {
+      violated: false,
+      unauthorizedApiFiles: [],
+    });
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/newpub.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/newpub.ts'],
+    });
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/newpub.ts'], ['src/newpub.ts']), {
+      violated: false,
+      unauthorizedApiFiles: [],
+    });
+
+    // Tracked .ts: internal edit -> ok; export added -> violated
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'const x = 2;\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []), {
+      violated: false,
+      unauthorizedApiFiles: [],
+    });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const x = 2;\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/app.ts'],
+    });
+
+    // Non-git dir -> git-status-failed
+    const nonGit = createTempProject();
+    try {
+      assert.deepEqual(detectPublicApiChanges(nonGit, headBefore, ['src/app.ts'], []), {
+        violated: true,
+        unauthorizedApiFiles: ['git-status-failed'],
+      });
+    } finally {
+      cleanup(nonGit);
+    }
+  });
+
+  test('restoreFromSnapshotDir table-driven validation rejections, excludeRelPaths, and existed=false unlink', () => {
+    const snapDir = createTempProject();
+    try {
+      // 1) Missing manifest.json
+      assert.deepEqual(restoreFromSnapshotDir(tmpDir, snapDir), { ok: false, restored: [] });
+
+      // 2) Invalid manifest shapes
+      const manifestPath = path.join(snapDir, 'manifest.json');
+      const rel = 'src/app.ts';
+      const goodKey = crypto.createHash('sha256').update(rel).digest('hex').slice(0, 16);
+      const goodBuf = Buffer.from('restored\n');
+      const goodHash = crypto.createHash('sha256').update(goodBuf).digest('hex');
+
+      const badManifests = [
+        { entries: 'not-array' },
+        { entries: [{ relPath: 123, existed: false, hash: null, key: goodKey }] },
+        { entries: [{ relPath: rel, existed: false, hash: null, key: 'bad' }] },
+        { entries: [{ relPath: rel, existed: false, hash: null, key: '0123456789abcdef' }] },
+        { entries: [{ relPath: '../escape.txt', existed: false, hash: null, key: crypto.createHash('sha256').update('../escape.txt').digest('hex').slice(0, 16) }] },
+        { entries: [{ relPath: rel, existed: true, hash: 'short', key: goodKey }] },
+        { entries: [{ relPath: rel, existed: true, hash: goodHash, key: goodKey }] }, // missing .bak
+      ];
+      for (const m of badManifests) {
+        fs.writeFileSync(manifestPath, JSON.stringify(m));
+        assert.deepEqual(restoreFromSnapshotDir(tmpDir, snapDir), { ok: false, restored: [] });
+      }
+
+      // Tampered .bak hash mismatch
+      fs.writeFileSync(path.join(snapDir, `${goodKey}.bak`), Buffer.from('tampered'));
+      fs.writeFileSync(manifestPath, JSON.stringify({ entries: [{ relPath: rel, existed: true, hash: goodHash, key: goodKey }] }));
+      assert.deepEqual(restoreFromSnapshotDir(tmpDir, snapDir), { ok: false, restored: [] });
+
+      // Valid restore with excludeRelPaths + existed=false unlink
+      const newRel = 'src/new-created.ts';
+      const newKey = crypto.createHash('sha256').update(newRel).digest('hex').slice(0, 16);
+      fs.writeFileSync(path.join(tmpDir, newRel), 'should be unlinked');
+      fs.writeFileSync(path.join(tmpDir, rel), 'modified');
+      fs.writeFileSync(path.join(snapDir, `${goodKey}.bak`), goodBuf);
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          entries: [
+            { relPath: rel, existed: true, hash: goodHash, key: goodKey },
+            { relPath: newRel, existed: false, hash: null, key: newKey },
+          ],
+        }),
+      );
+
+      const res = restoreFromSnapshotDir(tmpDir, snapDir, { excludeRelPaths: [rel] });
+      assert.deepEqual(res, { ok: true, restored: [newRel] });
+      assert.equal(fs.readFileSync(path.join(tmpDir, rel), 'utf8'), 'modified');
+      assert.equal(fs.existsSync(path.join(tmpDir, newRel)), false);
+    } finally {
+      cleanup(snapDir);
     }
   });
 });
