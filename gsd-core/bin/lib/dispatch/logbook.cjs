@@ -80,6 +80,10 @@ function aggregateForceLogbookEntries(phasesRoot) {
         for (let i = 0; i < lines.length; i += 1) {
             try {
                 const parsed = JSON.parse(lines[i]);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    errors.push(`Corrupt logbook entry at ${lbPath} line ${i + 1}: expected JSON object`);
+                    continue;
+                }
                 if (parsed.forced === true || parsed.event === 'force_run') {
                     entries.push({ phaseDir: dir.name, logbookPath: lbPath, entry: parsed });
                 }

@@ -106,7 +106,7 @@ From each phase's VERIFICATION.md, when it has one, extract:
 
 ## 3. Spawn Integration Checker & Audit Dispatch Logbooks
 
-Run `node gsd-tools.cjs dispatch-loop logbook-audit --json` (if `.planning/phases/*/DISPATCH-LOGBOOK.jsonl` exists) to aggregate all `--force` override entries across phases and surface any torn/corrupt logbook tails before milestone sign-off.
+Run `gsd_run dispatch-loop logbook-audit --json ${GSD_WS:+--ws=${GSD_WS##* }}` (if `.planning/phases/*/DISPATCH-LOGBOOK.jsonl` exists) to aggregate all `--force` override entries across phases and surface any torn/corrupt logbook tails before milestone sign-off.
 
 With phase context collected:
 

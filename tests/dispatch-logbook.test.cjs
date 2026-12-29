@@ -104,6 +104,14 @@ test('GATE-03: aggregateForceLogbookEntries collects forced runs across phases a
     assert.equal(badRes.ok, false);
     assert.equal(badRes.errors.length, 1);
     assert.match(badRes.errors[0], /06-broken/);
+
+    // WR-02: Non-object earlier line (null/array) is reported as error without TypeError
+    const p4 = path.join(phasesRoot, '07-null-line', LOGBOOK_FILENAME);
+    fs.mkdirSync(path.dirname(p4), { recursive: true });
+    fs.writeFileSync(p4, 'null\n{"event":"converged"}\n', 'utf8');
+    const nullLineRes = aggregateForceLogbookEntries(phasesRoot);
+    assert.equal(nullLineRes.ok, false);
+    assert.ok(nullLineRes.errors.some((e) => e.includes('07-null-line') && e.includes('expected JSON object')));
   } finally {
     cleanup(dir);
   }

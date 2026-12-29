@@ -342,9 +342,12 @@ export function verifyCalibratedModel(
     };
   }
   if (!parsed.passed) {
+    const reasonsText = Array.isArray(parsed.reasons)
+      ? parsed.reasons.filter((r) => typeof r === 'string').join('; ')
+      : 'missing reasons array';
     return {
       ok: false,
-      reason: `Calibration record for "${model}" failed hard gate (${parsed.reasons.join('; ')})`,
+      reason: `Calibration record for "${model}" failed hard gate (${reasonsText})`,
     };
   }
   const calTime = Date.parse(parsed.calibratedAt);

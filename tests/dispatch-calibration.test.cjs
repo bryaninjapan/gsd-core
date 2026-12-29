@@ -127,6 +127,16 @@ test('GATE-02: runModelCalibrationHarness persists pass/fail and verifyCalibrate
     const failedVerify = verifyCalibratedModel(dir, 'nararouter/bad-model');
     assert.equal(failedVerify.ok, false);
     assert.match(failedVerify.reason, /failed hard gate/);
+
+    // WR-01: Malformed failed calibration record with non-array reasons fails closed without TypeError
+    fs.writeFileSync(
+      getCalibrationPath(dir),
+      JSON.stringify({ model: 'nararouter/bad-reasons', passed: false, reasons: 'not-an-array' }),
+      'utf8',
+    );
+    const badReasonsVerify = verifyCalibratedModel(dir, 'nararouter/bad-reasons');
+    assert.equal(badReasonsVerify.ok, false);
+    assert.match(badReasonsVerify.reason, /missing reasons array/);
   } finally {
     cleanup(dir);
   }
