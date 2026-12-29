@@ -813,3 +813,140 @@ describe('dispatch-loop mutation hardening round 1 (table-driven)', () => {
     assert.throws(() => recordAuditViolation(proceeded, ['v']), /Cannot recordAuditViolation from terminal state ESCALATED_PROCEEDED/);
   });
 });
+
+describe('dispatch-loop mutation hardening round 2', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempProject();
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('loadDispatchStateStrict nested shape boundaries and optional valid combinations', () => {
+    const fs = require('node:fs');
+    const baseValid = {
+      ...createInitialLoopState('plan-check', { maxRounds: 10 }),
+      stateSeq: 1,
+      failedStep: 'REVISING',
+      verifySkipped: true,
+    };
+
+    const validPath = path.join(tmpDir, 'valid-bounds.json');
+    fs.writeFileSync(validPath, JSON.stringify(baseValid), 'utf8');
+    assert.equal(loadDispatchStateStrict(validPath).status, 'ok');
+
+    fs.writeFileSync(
+      validPath,
+      JSON.stringify({ ...createInitialLoopState('plan-check', { maxRounds: 1 }), failedStep: 'CHECKING', verify_skipped: true }),
+      'utf8',
+    );
+    assert.equal(loadDispatchStateStrict(validPath).status, 'ok');
+
+    const badCases = [
+      { round1Findings: [null] },
+      { round1Findings: [{ ...makeFinding(), dimension: '  ' }] },
+      { round1Findings: [{ ...makeFinding(), description: '  ' }] },
+      { round1Findings: [{ ...makeFinding(), sourceKind: 'other' }] },
+      { round1Findings: [{ ...makeFinding(), preDowngradeSeverity: 'high' }] },
+      { round1Findings: [{ ...makeFinding(), recurrence: 1.5 }] },
+      { round1Findings: [{ ...makeFinding(), driftDetected: 'false' }] },
+      { arbitrationHistory: [{ timestamp: '  ', action: 'proceed', reason: 'r' }] },
+      { arbitrationHistory: [{ timestamp: 't', action: 123, reason: 'r' }] },
+      { arbitrationHistory: [{ timestamp: 't', action: 'proceed', reason: 123 }] },
+      { arbitrationHistory: [{ timestamp: 't', action: 'proceed', reason: 'r', resolution: 123 }] },
+      { opencodeSessions: [{ round: 1.5, role: 'check', sessionId: 's', timestamp: 't' }] },
+      { opencodeSessions: [{ round: 0, role: '  ', sessionId: 's', timestamp: 't' }] },
+      { opencodeSessions: [{ round: 0, role: 'check', sessionId: '  ', timestamp: 't' }] },
+      { opencodeSessions: [{ round: 0, role: 'check', sessionId: 's', timestamp: '  ' }] },
+      { forcedRuns: [{ timestamp: '  ', mode: 'plan-check', reason: 'r' }] },
+      { forcedRuns: [{ timestamp: 't', mode: 'plan-check', reason: '  ' }] },
+      { configSnapshot: { verifyCommands: [1], allowEmptyVerify: false, maxFixerFiles: 1 } },
+      { configSnapshot: { verifyCommands: [], allowEmptyVerify: 'no', maxFixerFiles: 1 } },
+      { configSnapshot: { verifyCommands: [], allowEmptyVerify: false, maxFixerFiles: 1.5 } },
+      { pendingConflict: { dimension: 'd', target: 1, requiredProperty: 'p', conflictsWith: 'c', alternatives: 'a' } },
+      { recurrenceMap: { a: 1.5 } },
+      { prevIssueCount: 1.5 },
+      { stateSeq: 1.5 },
+    ];
+    const mutPath = path.join(tmpDir, 'mut2.json');
+    for (const mut of badCases) {
+      fs.writeFileSync(mutPath, JSON.stringify({ ...baseValid, ...mut }), 'utf8');
+      assert.equal(loadDispatchStateStrict(mutPath).status, 'corrupt', `Expected corrupt for ${JSON.stringify(mut)}`);
+    }
+  });
+
+  test('saveDispatchState live-pid lock timeout and missing-file stateSeq bump; evaluateRound & resolveEscalation adjust', () => {
+    const fs = require('node:fs');
+    const statePath = path.join(tmpDir, '.planning', 'phases', '05-r2', 'DISPATCH-STATE.json');
+
+    // Missing file with caller stateSeq=2 -> saved with stateSeq=3
+    const initSaved = saveDispatchState(statePath, { ...createInitialLoopState('code-review'), stateSeq: 2 });
+    assert.equal(initSaved.stateSeq, 3);
+
+    // Live PID lock is NOT broken and throws EEXIST after timeout
+    const lockPath = `${statePath}.lock`;
+    fs.writeFileSync(lockPath, `${process.pid}:${Date.now()}:live\n`, 'utf8');
+    assert.throws(() => saveDispatchState(statePath, initSaved), /EEXIST/);
+    fs.unlinkSync(lockPath);
+
+    // zeroWarning: false converges even with warnings; cap escalation when count improves (2 < 5) at maxRounds 2/2
+    let st = createInitialLoopState('code-review', { zeroWarning: false, maxRounds: 2 });
+    st = startLoop(st);
+    st = recordCheckOutcome(st, { kind: 'ok', slug: 's' });
+    const convWarn = evaluateRound(st, [makeFinding({ id: 'WR-1', severity: 'warning', preDowngradeSeverity: 'warning' })]);
+    assert.equal(convWarn.state, 'CONVERGED');
+
+    // Multi-round with backlog deduplication + cap escalation (count 2 < prev 5)
+    const r1 = evaluateRound(st, [
+      makeFinding({ id: 'CR-1' }),
+      makeFinding({ id: 'CR-2', evidenceLine: 30 }),
+      makeFinding({ id: 'CR-3', evidenceLine: 60 }),
+      makeFinding({ id: 'CR-4', evidenceLine: 90 }),
+      makeFinding({ id: 'CR-5', evidenceLine: 120 }),
+    ]);
+    assert.equal(r1.state, 'REVISING');
+    assert.equal(r1.prevIssueCount, 5);
+
+    const r2Check = recordRevisionOutcome(r1, { kind: 'revised' });
+    const r2Eval = recordCheckOutcome(r2Check, { kind: 'ok', slug: 's' });
+    const capEsc = evaluateRound(
+      r2Eval,
+      [
+        makeFinding({ id: 'CR-1' }),
+        makeFinding({ id: 'CR-2', evidenceLine: 30 }),
+        makeFinding({ id: 'WR-BACK', evidenceFile: 'src/other.ts', evidenceLine: 5, severity: 'warning', preDowngradeSeverity: 'warning' }),
+      ],
+      { fixerDiffFiles: ['src/auth.ts'] },
+    );
+    assert.equal(capEsc.state, 'ESCALATED');
+    assert.equal(capEsc.backlogFindings.length, 1);
+    assert.equal(capEsc.recurrenceMap['WR-BACK'], 1);
+    assert.match(capEsc.escalationReason, /Iteration cap reached \(2\/2\) with 2 open in-scope issue\(s\)/);
+
+    // resolveEscalation('adjust') resets all loop fields and appends arbitrationHistory
+    const adjusted = resolveEscalation(capEsc, 'adjust', 'narrow scope', '2026-12-29T12:00:00Z');
+    assert.equal(adjusted.state, 'IDLE');
+    assert.equal(adjusted.iteration, 0);
+    assert.equal(adjusted.prevIssueCount, null);
+    assert.equal(adjusted.retryCount, 0);
+    assert.equal(adjusted.conflictCount, 0);
+    assert.equal(adjusted.previousConflictProperty, null);
+    assert.equal(adjusted.pendingConflict, null);
+    assert.deepEqual(adjusted.openFindingIds, []);
+    assert.deepEqual(adjusted.round1Findings, []);
+    assert.deepEqual(adjusted.activeFindings, []);
+    assert.deepEqual(adjusted.recurrenceMap, {});
+    assert.deepEqual(adjusted.backlogFindings, []);
+    assert.equal(adjusted.escalationReason, null);
+    assert.equal(adjusted.failureReason, null);
+    assert.equal(adjusted.failedStep, null);
+    assert.deepEqual(adjusted.arbitrationHistory.slice(-1)[0], {
+      timestamp: '2026-12-29T12:00:00Z',
+      action: 'adjust',
+      reason: 'narrow scope',
+    });
+  });
+});
