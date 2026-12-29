@@ -14,7 +14,8 @@ const node_path_1 = __importDefault(require("node:path"));
 const read_only_git_env_cjs_1 = require("../read-only-git-env.cjs");
 exports.INTEGRATION_CONTRACT_FILENAME = 'INTEGRATION-CONTRACT.json';
 exports.INTEGRATION_CHECK_FILENAME = 'INTEGRATION-CHECK.md';
-const REQ_ID_RE = /\b([A-Z]{2,12}-\d{2,4})\b/g;
+const BULLET_REQ_RE = /^\s*(?:[-*]|\d+\.)\s+(?:\[[ xX]\]\s+)?\*\*([A-Z]{2,12}-\d{2,4})\b/;
+const TABLE_REQ_RE = /^\s*\|\s*([A-Z]{2,12}-\d{2,4})\s*\|/;
 /**
  * Deterministically extract all non-deferred requirement IDs from `REQUIREMENTS.md`.
  * Stops/skips sections headed by Deferred / Future / Out of Scope / v2.1+.
@@ -35,13 +36,14 @@ function extractActiveRequirementIds(requirementsMarkdown) {
             continue;
         if (/\(deferred\)|\[deferred\]/i.test(line))
             continue;
-        // Only collect requirement bullets/table rows/headings defining an ID (e.g. `- [ ] **GATE-01**:` or `| GATE-01 |`)
-        if (!/^\s*(?:[-*]|\d+\.|\|)/.test(line))
+        const bulletMatch = BULLET_REQ_RE.exec(line);
+        if (bulletMatch) {
+            ids.add(bulletMatch[1]);
             continue;
-        REQ_ID_RE.lastIndex = 0;
-        let match;
-        while ((match = REQ_ID_RE.exec(line)) !== null) {
-            ids.add(match[1]);
+        }
+        const tableMatch = TABLE_REQ_RE.exec(line);
+        if (tableMatch) {
+            ids.add(tableMatch[1]);
         }
     }
     return [...ids].sort((a, b) => a.localeCompare(b));

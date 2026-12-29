@@ -23,6 +23,8 @@ const plan_scan_cjs_1 = __importDefault(require("../plan-scan.cjs"));
 const contract_cjs_1 = require("./contract.cjs");
 const loop_cjs_1 = require("./loop.cjs");
 const verify_cjs_1 = require("./verify.cjs");
+const calibration_cjs_1 = require("./calibration.cjs");
+const logbook_cjs_1 = require("./logbook.cjs");
 const review_lane_descriptor_cjs_1 = require("../review-lane-descriptor.cjs");
 const review_lane_invocation_cjs_1 = require("../review-lane-invocation.cjs");
 const review_lane_runner_cjs_1 = require("../review-lane-runner.cjs");
@@ -569,6 +571,9 @@ function collectExtraProtectedPaths(repoRoot, phaseDir, stateFilePath, role) {
     const stateRel = node_path_1.default.relative(repoRoot, stateFilePath).replace(/\\/g, '/');
     if (!stateRel.startsWith('..'))
         extra.push(stateRel);
+    const logbookRel = node_path_1.default.relative(repoRoot, node_path_1.default.join(phaseDir, logbook_cjs_1.LOGBOOK_FILENAME)).replace(/\\/g, '/');
+    if (!logbookRel.startsWith('..'))
+        extra.push(logbookRel);
     try {
         const scanned = (0, plan_scan_cjs_1.default)(phaseDir);
         const targets = role === 'revise' ? scanned.summaryFiles : [...scanned.planFiles, ...scanned.summaryFiles];
@@ -1172,6 +1177,29 @@ async function runDispatchLoopController(opts) {
             error: 'workflow.dispatch_loop.verify_commands is empty (fail-closed; set allow_empty_verify: true to bypass)',
         };
     }
+    if (opts.skipCalibrationForTest !== true) {
+        const calRes = (0, calibration_cjs_1.verifyCalibratedModel)(opts.repoRoot, cfg.model ?? '');
+        if (!calRes.ok) {
+            const initial = (0, loop_cjs_1.createInitialLoopState)(opts.mode, {
+                maxRounds: cfg.maxRounds,
+                zeroWarning: cfg.zeroWarning,
+                maxTotalRetries: cfg.maxTotalRetries,
+                autoMode: opts.autoMode ?? false,
+            });
+            return { ok: false, state: initial, verifySkipped: false, error: calRes.reason };
+        }
+    }
+    const logbookPath = node_path_1.default.join(opts.phaseDir, logbook_cjs_1.LOGBOOK_FILENAME);
+    const lbTail = (0, logbook_cjs_1.validateLogbookTail)(logbookPath);
+    if (!lbTail.ok) {
+        const initial = (0, loop_cjs_1.createInitialLoopState)(opts.mode, {
+            maxRounds: cfg.maxRounds,
+            zeroWarning: cfg.zeroWarning,
+            maxTotalRetries: cfg.maxTotalRetries,
+            autoMode: opts.autoMode ?? false,
+        });
+        return { ok: false, state: initial, verifySkipped: false, error: lbTail.error };
+    }
     let lockLost = false;
     let ownedLockToken = '';
     const controllerLockPath = node_path_1.default.join(opts.phaseDir, 'DISPATCH-LOOP.lock');
@@ -1278,6 +1306,16 @@ async function runDispatchLoopController(opts) {
                 ...state,
                 forcedRuns: [...(state.forcedRuns ?? []), forceEntry],
             };
+            (0, logbook_cjs_1.appendLogbookEntry)(logbookPath, {
+                timestamp: forceEntry.timestamp,
+                event: 'force_run',
+                phase: node_path_1.default.basename(opts.phaseDir),
+                mode: opts.mode,
+                state: state.state,
+                ...(state.stateSeq !== undefined ? { stateSeq: state.stateSeq } : {}),
+                forced: true,
+                reason: forceEntry.reason,
+            });
         }
         if (state.state === 'IDLE') {
             const initDirtyRes = listGitDirtyRelPaths(opts.repoRoot);
@@ -1485,6 +1523,20 @@ async function runDispatchLoopController(opts) {
                     expectedDirtyFiles,
                 };
                 state = persistOrThrowIfLockLost(state);
+                const lbEvent = state.state === 'CONVERGED'
+                    ? 'converged'
+                    : state.state === 'ESCALATED'
+                        ? 'escalated'
+                        : 'round_complete';
+                (0, logbook_cjs_1.appendLogbookEntry)(logbookPath, {
+                    timestamp: new Date().toISOString(),
+                    event: lbEvent,
+                    phase: node_path_1.default.basename(opts.phaseDir),
+                    mode: opts.mode,
+                    state: state.state,
+                    ...(state.stateSeq !== undefined ? { stateSeq: state.stateSeq } : {}),
+                    ...(state.escalationReason ? { reason: state.escalationReason } : {}),
+                });
                 continue;
             }
             if (state.state === 'REVISING') {

@@ -18,3 +18,6 @@ __exportStar(require("./contract.cjs"), exports);
 __exportStar(require("./loop.cjs"), exports);
 __exportStar(require("./verify.cjs"), exports);
 __exportStar(require("./lane.cjs"), exports);
+__exportStar(require("./calibration.cjs"), exports);
+__exportStar(require("./logbook.cjs"), exports);
+__exportStar(require("./integration-lane.cjs"), exports);

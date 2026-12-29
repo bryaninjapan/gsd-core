@@ -32,7 +32,8 @@ export interface FileLineVerificationResult {
   readonly failures: readonly string[];
 }
 
-const REQ_ID_RE = /\b([A-Z]{2,12}-\d{2,4})\b/g;
+const BULLET_REQ_RE = /^\s*(?:[-*]|\d+\.)\s+(?:\[[ xX]\]\s+)?\*\*([A-Z]{2,12}-\d{2,4})\b/;
+const TABLE_REQ_RE = /^\s*\|\s*([A-Z]{2,12}-\d{2,4})\s*\|/;
 
 /**
  * Deterministically extract all non-deferred requirement IDs from `REQUIREMENTS.md`.
@@ -54,13 +55,14 @@ export function extractActiveRequirementIds(requirementsMarkdown: string): reado
     if (inDeferredSection) continue;
     if (/\(deferred\)|\[deferred\]/i.test(line)) continue;
 
-    // Only collect requirement bullets/table rows/headings defining an ID (e.g. `- [ ] **GATE-01**:` or `| GATE-01 |`)
-    if (!/^\s*(?:[-*]|\d+\.|\|)/.test(line)) continue;
-
-    REQ_ID_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = REQ_ID_RE.exec(line)) !== null) {
-      ids.add(match[1]);
+    const bulletMatch = BULLET_REQ_RE.exec(line);
+    if (bulletMatch) {
+      ids.add(bulletMatch[1]);
+      continue;
+    }
+    const tableMatch = TABLE_REQ_RE.exec(line);
+    if (tableMatch) {
+      ids.add(tableMatch[1]);
     }
   }
 

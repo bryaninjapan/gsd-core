@@ -205,4 +205,88 @@ describe('dispatch-cli (WIRE-01)', () => {
     assert.match(fixWf, /malformed workflow\.code_review/);
     assert.doesNotMatch(fixWf, /workflow\.code_review[^\n]*\|\|\s*echo\s+"true"/);
   });
+
+  test('GATE-02, GATE-03, GATE-04 CLI: calibrate, run calibration refusal, logbook-audit, and integration-check', async () => {
+    // 1) calibrate requires --model
+    const noModelCal = await runGsdToolsAsync('dispatch-loop calibrate', tmpDir);
+    assert.equal(noModelCal.success, false);
+    assert.match(noModelCal.error, /--model <model> is required/);
+
+    // 2) dispatch-loop run refuses uncalibrated / failed / mismatched / expired models
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'config.json'),
+      JSON.stringify({
+        workflow: { dispatch_loop: { enabled: true, allow_empty_verify: true } },
+        review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } },
+      }),
+    );
+
+    const runMissingCal = await runGsdToolsAsync('dispatch-loop run --phase 3 --kind plan', tmpDir);
+    assert.equal(runMissingCal.success, false);
+    assert.match(runMissingCal.output, /Missing calibration record/);
+
+    const calPath = path.join(tmpDir, '.planning', 'DISPATCH-CALIBRATION.json');
+    fs.writeFileSync(
+      calPath,
+      JSON.stringify({
+        model: 'nararouter/other-model',
+        baselineModel: 'nararouter/gpt-6-luna-free',
+        calibratedAt: new Date().toISOString(),
+        ttlMs: 86_400_000,
+        passed: true,
+        totalSamples: 20,
+        parseErrors: 0,
+        criticalDeviations: 0,
+        warningDeviations: 0,
+        reasons: [],
+      }),
+    );
+    const runMismatchCal = await runGsdToolsAsync('dispatch-loop run --phase 3 --kind plan', tmpDir);
+    assert.equal(runMismatchCal.success, false);
+    assert.match(runMismatchCal.output, /Model mismatch/);
+
+    // 3) logbook-audit aggregates forced entries and fails closed on torn half-line
+    const lbPath = path.join(phaseDir, 'DISPATCH-LOGBOOK.jsonl');
+    fs.writeFileSync(
+      lbPath,
+      `${JSON.stringify({
+        timestamp: '2026-12-30T00:00:00.000Z',
+        event: 'force_run',
+        phase: '03-test',
+        mode: 'plan-check',
+        forced: true,
+        reason: 'cli-audit-test',
+      })}\n`,
+      'utf8',
+    );
+    const lbOk = await runGsdToolsAsync('dispatch-loop logbook-audit', tmpDir);
+    assert.equal(lbOk.success, true);
+    const lbParsed = JSON.parse(lbOk.output);
+    assert.equal(lbParsed.ok, true);
+    assert.equal(lbParsed.entries.length, 1);
+    assert.equal(lbParsed.entries[0].entry.reason, 'cli-audit-test');
+
+    fs.appendFileSync(lbPath, '{"half":true', 'utf8');
+    const lbBad = await runGsdToolsAsync('dispatch-loop logbook-audit', tmpDir);
+    assert.equal(lbBad.success, false);
+    assert.match(lbBad.output, /missing trailing newline/);
+
+    // 4) integration-check fails closed on path traversal & missing contract
+    const intTrav = await runGsdToolsAsync('dispatch-loop integration-check --contract ../evil.json', tmpDir);
+    assert.equal(intTrav.success, false);
+    assert.match(intTrav.error, /escapes repoRoot/);
+
+    fs.mkdirSync(path.join(tmpDir, 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'agents', 'gsd-integration-checker.md'), '# Checker\n');
+    const intMissing = await runGsdToolsAsync('dispatch-loop integration-check', tmpDir);
+    assert.equal(intMissing.success, false);
+    assert.match(intMissing.error, /Missing integration contract/);
+
+    // 5) audit-milestone.md wires logbook-audit
+    const auditWf = fs.readFileSync(
+      path.resolve(__dirname, '..', 'gsd-core', 'workflows', 'audit-milestone.md'),
+      'utf8',
+    );
+    assert.match(auditWf, /dispatch-loop logbook-audit/);
+  });
 });

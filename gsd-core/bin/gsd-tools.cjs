@@ -5581,11 +5581,72 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
   const parsed = parseNamedArgsOrExit(args, specFor('dispatch-loop'), error);
   const sub = args[1];
   const nodePath = require('node:path');
+  const laneLib = require('./lib/dispatch/lane.cjs');
+  const calLib = require('./lib/dispatch/calibration.cjs');
+  const logbookLib = require('./lib/dispatch/logbook.cjs');
+  const intLib = require('./lib/dispatch/integration-lane.cjs');
+  const secLib = require('./lib/security.cjs');
+  const phasesRoot = nodePath.join(cwd, '.planning', 'phases');
+
+  if (sub === 'calibrate') {
+    const model = typeof parsed.model === 'string' ? parsed.model.trim() : '';
+    if (!model) {
+      error('dispatch-loop calibrate: --model <model> is required');
+    }
+    const calRes = await calLib.runModelCalibrationHarness({
+      repoRoot: cwd,
+      model,
+      asyncSpawn: laneLib.createAsyncWatchdogSpawn({ totalTimeoutMs: 60_000 }),
+    });
+    if (!calRes.ok) {
+      process.exitCode = 1;
+    }
+    output(calRes, raw);
+    return;
+  }
+
+  if (sub === 'logbook-audit') {
+    const lbRes = logbookLib.aggregateForceLogbookEntries(phasesRoot);
+    if (!lbRes.ok) {
+      process.exitCode = 1;
+    }
+    output(lbRes, raw);
+    return;
+  }
+
+  if (sub === 'integration-check') {
+    const cfgRes = laneLib.strictReadDispatchLoopConfig(cwd);
+    const model =
+      (typeof parsed.model === 'string' && parsed.model.trim()) ||
+      (cfgRes.ok && cfgRes.config.model) ||
+      '';
+    if (!model) {
+      error('dispatch-loop integration-check: --model <model> or review.models.opencode is required');
+    }
+    let contractPath;
+    if (typeof parsed.contract === 'string' && parsed.contract.trim()) {
+      contractPath = secLib.tryWithinRoot(parsed.contract.trim(), cwd, secLib.PathAcceptance.RelativeOnly);
+      if (contractPath === null) {
+        error(`dispatch-loop integration-check: --contract escapes repoRoot: ${parsed.contract}`);
+      }
+    }
+    const intRes = await intLib.runIntegrationCheckLane({
+      repoRoot: cwd,
+      model,
+      ...(contractPath ? { contractPath } : {}),
+      asyncSpawn: laneLib.createAsyncWatchdogSpawn({ totalTimeoutMs: 300_000 }),
+    });
+    if (!intRes.ok) {
+      process.exitCode = 1;
+    }
+    output(intRes, raw);
+    return;
+  }
+
   const phaseArg = parsed.phase;
   if (!phaseArg) {
     error('dispatch-loop: --phase <N> is required');
   }
-  const phasesRoot = nodePath.join(cwd, '.planning', 'phases');
   let phaseDir = null;
   if (fs.existsSync(phasesRoot)) {
     const pad = String(phaseArg).padStart(2, '0');
@@ -5601,8 +5662,6 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
   }
   const statePath = nodePath.join(phaseDir, 'DISPATCH-STATE.json');
   const loopLib = require('./lib/dispatch/loop.cjs');
-  const laneLib = require('./lib/dispatch/lane.cjs');
-  const secLib = require('./lib/security.cjs');
 
   if (sub === 'status') {
     const loaded = loopLib.loadDispatchStateStrict(statePath);
@@ -5699,7 +5758,7 @@ async function routeDispatchLoop({ args, cwd, raw, error }) {
     return;
   }
 
-  error('Usage: gsd-tools dispatch-loop <run|status|resolve> --phase <N> [options]');
+  error('Usage: gsd-tools dispatch-loop <run|status|resolve|calibrate|logbook-audit|integration-check> [options]');
 }
 
 const HOST_COMMAND_ROUTERS = {

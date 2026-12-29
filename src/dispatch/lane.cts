@@ -41,6 +41,8 @@ import {
   runVerifyCommandsAsync,
   type WriteRoleGuard,
 } from './verify.cjs';
+import { verifyCalibratedModel } from './calibration.cjs';
+import { appendLogbookEntry, LOGBOOK_FILENAME, validateLogbookTail } from './logbook.cjs';
 import { REVIEWER_LANES } from '../review-lane-descriptor.cjs';
 import { applyPromptOverride, refuseIfOverCap, resolveLanePlan } from '../review-lane-invocation.cjs';
 import { runLane, type LaneRunResult, type RunnerDeps, type SpawnOutcome } from '../review-lane-runner.cjs';
@@ -696,6 +698,8 @@ function collectExtraProtectedPaths(
   const extra: string[] = [];
   const stateRel = path.relative(repoRoot, stateFilePath).replace(/\\/g, '/');
   if (!stateRel.startsWith('..')) extra.push(stateRel);
+  const logbookRel = path.relative(repoRoot, path.join(phaseDir, LOGBOOK_FILENAME)).replace(/\\/g, '/');
+  if (!logbookRel.startsWith('..')) extra.push(logbookRel);
   try {
     const scanned = scanPhasePlans(phaseDir);
     const targets = role === 'revise' ? scanned.summaryFiles : [...scanned.planFiles, ...scanned.summaryFiles];
@@ -725,6 +729,8 @@ export interface ExecuteRoleOptions {
   readonly isolationOverride?: () => IsolationResolution;
   readonly allowNonWorktreeForTest?: boolean;
   readonly hasBinaryOverride?: (name: string) => boolean;
+  /** Test-only bypass; never exposed to CLI flags. */
+  readonly skipCalibrationForTest?: boolean;
 }
 
 export interface ExecuteRoleOutcome {
@@ -1093,6 +1099,8 @@ export interface ControllerOptions {
   readonly isolationOverride?: () => IsolationResolution;
   readonly allowNonWorktreeForTest?: boolean;
   readonly hasBinaryOverride?: (name: string) => boolean;
+  /** Test-only bypass; never exposed to CLI flags. */
+  readonly skipCalibrationForTest?: boolean;
 }
 
 export interface ControllerResult {
@@ -1358,6 +1366,31 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
     };
   }
 
+  if (opts.skipCalibrationForTest !== true) {
+    const calRes = verifyCalibratedModel(opts.repoRoot, cfg.model ?? '');
+    if (!calRes.ok) {
+      const initial = createInitialLoopState(opts.mode, {
+        maxRounds: cfg.maxRounds,
+        zeroWarning: cfg.zeroWarning,
+        maxTotalRetries: cfg.maxTotalRetries,
+        autoMode: opts.autoMode ?? false,
+      });
+      return { ok: false, state: initial, verifySkipped: false, error: calRes.reason };
+    }
+  }
+
+  const logbookPath = path.join(opts.phaseDir, LOGBOOK_FILENAME);
+  const lbTail = validateLogbookTail(logbookPath);
+  if (!lbTail.ok) {
+    const initial = createInitialLoopState(opts.mode, {
+      maxRounds: cfg.maxRounds,
+      zeroWarning: cfg.zeroWarning,
+      maxTotalRetries: cfg.maxTotalRetries,
+      autoMode: opts.autoMode ?? false,
+    });
+    return { ok: false, state: initial, verifySkipped: false, error: lbTail.error };
+  }
+
   let lockLost = false;
   let ownedLockToken = '';
   const controllerLockPath = path.join(opts.phaseDir, 'DISPATCH-LOOP.lock');
@@ -1468,6 +1501,16 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
         ...state,
         forcedRuns: [...(state.forcedRuns ?? []), forceEntry],
       };
+      appendLogbookEntry(logbookPath, {
+        timestamp: forceEntry.timestamp,
+        event: 'force_run',
+        phase: path.basename(opts.phaseDir),
+        mode: opts.mode,
+        state: state.state,
+        ...(state.stateSeq !== undefined ? { stateSeq: state.stateSeq } : {}),
+        forced: true,
+        reason: forceEntry.reason,
+      });
     }
 
     if (state.state === 'IDLE') {
@@ -1697,6 +1740,21 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           expectedDirtyFiles,
         };
         state = persistOrThrowIfLockLost(state);
+        const lbEvent =
+          state.state === 'CONVERGED'
+            ? 'converged'
+            : state.state === 'ESCALATED'
+              ? 'escalated'
+              : 'round_complete';
+        appendLogbookEntry(logbookPath, {
+          timestamp: new Date().toISOString(),
+          event: lbEvent,
+          phase: path.basename(opts.phaseDir),
+          mode: opts.mode,
+          state: state.state,
+          ...(state.stateSeq !== undefined ? { stateSeq: state.stateSeq } : {}),
+          ...(state.escalationReason ? { reason: state.escalationReason } : {}),
+        });
         continue;
       }
 

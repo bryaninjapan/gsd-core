@@ -104,7 +104,9 @@ From each phase's VERIFICATION.md, when it has one, extract:
 - **Anti-patterns found:** TODOs, stubs, placeholders
 - **Requirements coverage:** which requirements satisfied/blocked
 
-## 3. Spawn Integration Checker
+## 3. Spawn Integration Checker & Audit Dispatch Logbooks
+
+Run `node gsd-tools.cjs dispatch-loop logbook-audit --json` (if `.planning/phases/*/DISPATCH-LOGBOOK.jsonl` exists) to aggregate all `--force` override entries across phases and surface any torn/corrupt logbook tails before milestone sign-off.
 
 With phase context collected:
 

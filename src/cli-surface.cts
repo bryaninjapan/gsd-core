@@ -295,7 +295,7 @@ const DECLARED_VERBS: Record<string, VerbSpec> = {
   // ─── dispatch ──────────────────────────────────────────────────────────────
   'dispatch-loop': {
     positionals: 2,
-    valueFlags: ['action', 'force-reason', 'kind', 'phase', 'resolution', 'slot'],
+    valueFlags: ['action', 'contract', 'force-reason', 'kind', 'model', 'phase', 'resolution', 'slot'],
     booleanFlags: ['auto', 'force', 'json', 'raw'],
   },
   'dispatch-should-flatten': { positionals: 1, booleanFlags: JSON_FLAG },

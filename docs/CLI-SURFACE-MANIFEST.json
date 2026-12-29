@@ -1156,10 +1156,12 @@
       "flags": {
         "action": "value",
         "auto": "boolean",
+        "contract": "value",
         "force": "boolean",
         "force-reason": "value",
         "json": "boolean",
         "kind": "value",
+        "model": "value",
         "phase": "value",
         "raw": "boolean",
         "resolution": "value",

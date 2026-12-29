@@ -23,6 +23,27 @@ const TEST_IDLE_WATCHDOG_MS = 150;
 const TEST_POLL_INTERVAL_MS = 30;
 const TEST_TOTAL_TIMEOUT_MS = 5_000;
 
+function seedCalibrationRecord(repoRoot, model = 'nararouter/gpt-6-luna-free') {
+  const calPath = path.join(repoRoot, '.planning', 'DISPATCH-CALIBRATION.json');
+  fs.mkdirSync(path.dirname(calPath), { recursive: true });
+  fs.writeFileSync(
+    calPath,
+    JSON.stringify({
+      model,
+      baselineModel: 'nararouter/gpt-6-luna-free',
+      calibratedAt: new Date().toISOString(),
+      ttlMs: 7 * 24 * 60 * 60 * 1000,
+      passed: true,
+      totalSamples: 20,
+      parseErrors: 0,
+      criticalDeviations: 0,
+      warningDeviations: 0,
+      reasons: [],
+    }),
+    'utf8',
+  );
+}
+
 describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
   let tmpDir;
   let phaseDir;
@@ -58,6 +79,7 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
         },
       }),
     );
+    seedCalibrationRecord(tmpDir, 'deepseek/deepseek-reasoner');
     execGit(['rm', '-r', '--cached', '--ignore-unmatch', '.planning'], { cwd: tmpDir });
     assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
     assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
@@ -1062,6 +1084,7 @@ describe('dispatch-lane mutation hardening round 2 (semi-pure logic)', () => {
         },
       }),
     );
+    seedCalibrationRecord(tmpDir, 'nararouter/gpt-6-luna-free');
     assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
     assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
   });
@@ -1394,6 +1417,7 @@ describe('dispatch-lane mutation hardening round 3 (controller, executeDispatchR
         },
       }),
     );
+    seedCalibrationRecord(tmpDir, 'nararouter/gpt-6-luna-free');
     assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
     assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
   });
@@ -1792,6 +1816,7 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
         },
       }),
     );
+    seedCalibrationRecord(tmpDir, 'nararouter/gpt-6-luna-free');
     assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
     assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
   });
@@ -2102,5 +2127,86 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
     assert.ok(dirtyRes.state.expectedDirtyFiles.includes('src/app.ts'));
     assert.ok(dirtyRes.state.expectedDirtyFiles.includes('verify-artifact.txt'));
     assert.ok(dirtyRes.state.expectedDirtyFiles.includes('base.txt'));
+  });
+
+  test('GATE-02 & GATE-03 wiring: unset cfg.model fail-closed, calibration mismatch/missing, logbook force audit & worker isolation', async (t) => {
+    const { LOGBOOK_FILENAME, aggregateForceLogbookEntries } = require('../gsd-core/bin/lib/dispatch/logbook.cjs');
+
+    // 1) cfg.model unset (undefined) -> fail-closed (no silent calibration bypass!)
+    const configLoader = require('../gsd-core/bin/lib/config-loader.cjs');
+    try {
+      t.mock.method(configLoader, 'loadConfig', () => ({
+        workflow: { dispatch_loop: { enabled: true, allow_empty_verify: true } },
+        review: { timeouts: { opencode: 300_000 }, models: {} },
+      }));
+      const unsetRes = await runDispatchLoopController({
+        repoRoot: tmpDir,
+        phaseDir,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(unsetRes.ok, false);
+      assert.match(unsetRes.error, /Calibration check failed: model is empty/);
+    } finally {
+      t.mock.restoreAll();
+    }
+
+    // 2) Missing DISPATCH-CALIBRATION.json -> fail-closed
+    fs.unlinkSync(path.join(tmpDir, '.planning', 'DISPATCH-CALIBRATION.json'));
+    const missingCal = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+    });
+    assert.equal(missingCal.ok, false);
+    assert.match(missingCal.error, /Missing calibration record/);
+
+    // 3) Re-seed calibration; --force writes force_run + converged to DISPATCH-LOGBOOK.jsonl
+    seedCalibrationRecord(tmpDir, 'nararouter/gpt-6-luna-free');
+    const forceRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      force: true,
+      forceReason: 'gate03-audit',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+        stderr: '',
+        idleTimedOut: false,
+      }),
+    });
+    assert.equal(forceRes.ok, true);
+    const lbPath = path.join(phaseDir, LOGBOOK_FILENAME);
+    assert.equal(fs.existsSync(lbPath), true);
+    const agg = aggregateForceLogbookEntries(path.join(tmpDir, '.planning', 'phases'));
+    assert.equal(agg.ok, true);
+    assert.equal(agg.entries.length, 1);
+    assert.equal(agg.entries[0].entry.reason, 'gate03-audit');
+
+    // 4) Worker modifying DISPATCH-LOGBOOK.jsonl triggers ESCALATED & restores logbook
+    const beforeLb = fs.readFileSync(lbPath, 'utf8');
+    const workerOut = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: path.join(phaseDir, 'DISPATCH-STATE.json'),
+      role: 'revise',
+      config: readDispatchLoopConfig(tmpDir),
+      openFindings: [],
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        fs.writeFileSync(lbPath, '{"tampered":true}\n');
+        return { status: 0, stdout: 'revised', stderr: '', idleTimedOut: false };
+      },
+    });
+    assert.equal(workerOut.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(workerOut.guardViolation, /Protected planning files modified/);
+    assert.equal(fs.readFileSync(lbPath, 'utf8'), beforeLb);
   });
 });
