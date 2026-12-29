@@ -20,6 +20,7 @@ const {
   sanitizeConflictField,
   upsertConflictSlot,
   countOpenConflictsInSlot,
+  filterClosedScopeFindings,
 } = require('../gsd-core/bin/lib/dispatch/loop.cjs');
 
 function makeFinding(overrides = {}) {
@@ -495,5 +496,320 @@ describe('dispatch-loop (LOOP-01..04, LOOP-06)', () => {
       }),
     );
     assert.equal(loadDispatchStateStrict(validExtraPath).status, 'ok');
+  });
+});
+
+describe('dispatch-loop mutation hardening round 1 (table-driven)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempProject();
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('loadDispatchStateStrict rejects every invalid schema field and accepts full valid optional fields', () => {
+    const fs = require('node:fs');
+    const missingPath = path.join(tmpDir, 'does-not-exist.json');
+    assert.deepEqual(loadDispatchStateStrict(missingPath), { status: 'missing' });
+
+    const badJsonPath = path.join(tmpDir, 'bad-json.json');
+    fs.writeFileSync(badJsonPath, '{not valid json', 'utf8');
+    const badJsonRes = loadDispatchStateStrict(badJsonPath);
+    assert.equal(badJsonRes.status, 'corrupt');
+    assert.match(badJsonRes.error, /Corrupt DISPATCH-STATE\.json/);
+
+    const baseValid = {
+      ...createInitialLoopState('code-review'),
+      stateSeq: 1,
+      failedStep: null,
+      prevIssueCount: 2,
+      pendingConflict: {
+        dimension: 'd',
+        target: 't',
+        requiredProperty: 'p',
+        conflictsWith: 'c',
+        alternatives: 'a',
+      },
+      escalationReason: 'esc',
+      failureReason: 'fail',
+      round1Findings: [makeFinding()],
+      activeFindings: [makeFinding()],
+      backlogFindings: [makeFinding()],
+      arbitrationHistory: [{ timestamp: '2026-12-29T00:00:00Z', action: 'proceed', reason: 'ok', resolution: 'yes' }],
+      verifySkipped: false,
+      verify_skipped: false,
+      expectedDirtyFiles: ['a.ts'],
+      roundBaselineDirtyFiles: ['b.ts'],
+      verifyDirtyFiles: ['c.ts'],
+      forcedRuns: [{ timestamp: '2026-12-29T00:00:00Z', mode: 'plan-check', reason: 'r' }],
+      opencodeSessions: [{ round: 1, role: 'check', sessionId: 'ses_1', timestamp: '2026-12-29T00:00:00Z' }],
+      configSnapshot: { verifyCommands: ['npm test'], allowEmptyVerify: false, maxFixerFiles: 5 },
+    };
+
+    const validPath = path.join(tmpDir, 'full-valid.json');
+    fs.writeFileSync(validPath, JSON.stringify(baseValid), 'utf8');
+    assert.equal(loadDispatchStateStrict(validPath).status, 'ok');
+
+    const invalidMutations = [
+      { version: 2 },
+      { mode: 'invalid' },
+      { state: 'UNKNOWN' },
+      { zeroWarning: 'false' },
+      { autoMode: 0 },
+      { iteration: -1 },
+      { iteration: 1.5 },
+      { maxRounds: 0 },
+      { maxRounds: 11 },
+      { retryCount: -1 },
+      { maxTotalRetries: -1 },
+      { conflictCount: -1 },
+      { failedStep: 'REVISING_BAD' },
+      { recurrenceMap: null },
+      { recurrenceMap: [] },
+      { recurrenceMap: { a: 0 } },
+      { openFindingIds: [123] },
+      { prevIssueCount: -1 },
+      { pendingConflict: { dimension: 1, target: 't', requiredProperty: 'p', conflictsWith: 'c', alternatives: 'a' } },
+      { escalationReason: 123 },
+      { failureReason: 123 },
+      { stateSeq: 0 },
+      { round1Findings: [{ ...makeFinding(), id: '  ' }] },
+      { activeFindings: [{ ...makeFinding(), severity: 'high' }] },
+      { backlogFindings: [{ ...makeFinding(), recurrence: 0 }] },
+      { arbitrationHistory: [{ timestamp: 't', action: 'invalid', reason: 'r' }] },
+      { verifySkipped: 'yes' },
+      { verify_skipped: 'no' },
+      { verifySkipped: true, verify_skipped: false },
+      { expectedDirtyFiles: [42] },
+      { roundBaselineDirtyFiles: [42] },
+      { verifyDirtyFiles: [42] },
+      { forcedRuns: [{ timestamp: 't', mode: 'bad', reason: 'r' }] },
+      { opencodeSessions: [{ round: -1, role: 'check', sessionId: 's', timestamp: 't' }] },
+      { configSnapshot: { verifyCommands: ['npm test'], allowEmptyVerify: false, maxFixerFiles: 0 } },
+    ];
+
+    const mutPath = path.join(tmpDir, 'mut.json');
+    for (const mut of invalidMutations) {
+      fs.writeFileSync(mutPath, JSON.stringify({ ...baseValid, ...mut }), 'utf8');
+      const r = loadDispatchStateStrict(mutPath);
+      assert.equal(r.status, 'corrupt', `Expected corrupt for mutation ${JSON.stringify(mut)}`);
+      assert.equal(r.error, 'DISPATCH-STATE.json failed schema validation');
+    }
+  });
+
+  test('saveDispatchState enforces corrupt guard, CAS stateSeq, and stale lock recovery', () => {
+    const fs = require('node:fs');
+    const statePath = path.join(tmpDir, '.planning', 'phases', '05-test', 'DISPATCH-STATE.json');
+
+    const s1 = saveDispatchState(statePath, createInitialLoopState('plan-check'));
+    assert.equal(s1.stateSeq, 1);
+
+    const s2 = saveDispatchState(statePath, { ...s1, state: 'CHECKING' });
+    assert.equal(s2.stateSeq, 2);
+
+    // CAS mismatch -> throws & releases lock
+    assert.throws(
+      () => saveDispatchState(statePath, { ...s1, state: 'CHECKING' }),
+      /Concurrent state modification detected \(expected stateSeq === 2, got 1\)/,
+    );
+    assert.equal(fs.existsSync(`${statePath}.lock`), false);
+
+    // Stale lock (>30s old, dead PID 999999) is automatically cleaned up
+    const lockPath = `${statePath}.lock`;
+    fs.writeFileSync(lockPath, '999999:1:old\n', 'utf8');
+    const oldTime = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    const s3 = saveDispatchState(statePath, { ...s2, state: 'EVALUATING' });
+    assert.equal(s3.stateSeq, 3);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // Corrupt state on disk -> refuses overwrite & releases lock
+    fs.writeFileSync(statePath, '{corrupt', 'utf8');
+    assert.throws(
+      () => saveDispatchState(statePath, createInitialLoopState('plan-check')),
+      /Refusing to overwrite corrupt state/,
+    );
+    assert.equal(fs.existsSync(lockPath), false);
+  });
+
+  test('sanitizeConflictField, countOpenConflictsInSlot, and upsertConflictSlot handle formatting and boundaries', () => {
+    assert.equal(sanitizeConflictField('  ###-|` \n\tHello\t  World\r\n '), 'Hello World');
+    assert.equal(countOpenConflictsInSlot('no markers'), 0);
+    assert.equal(countOpenConflictsInSlot('<!-- gsd:plan-revision-conflicts:end --><!-- gsd:plan-revision-conflicts:begin -->'), 0);
+
+    const conflict = {
+      dimension: '#dim',
+      target: '05-01',
+      requiredProperty: 'prop\n1',
+      conflictsWith: 'D-1',
+      alternatives: 'Alt\t1',
+    };
+    const emptyRes = upsertConflictSlot('', conflict);
+    assert.equal(countOpenConflictsInSlot(emptyRes), 1);
+
+    const noTrailingNl = upsertConflictSlot('# Title', conflict);
+    assert.equal(countOpenConflictsInSlot(noTrailingNl), 1);
+
+    // Slot without header adds header; closed [x] line not counted as open
+    const slotWithoutHeader = [
+      '<!-- gsd:plan-revision-conflicts:begin -->',
+      '- [x] REVISION_CONFLICT old',
+      '<!-- gsd:plan-revision-conflicts:end -->',
+    ].join('\r\n');
+    assert.equal(countOpenConflictsInSlot(slotWithoutHeader), 0);
+    const appended = upsertConflictSlot(slotWithoutHeader, conflict);
+    assert.match(appended, /## Plan-Revision Conflicts/);
+    assert.equal(countOpenConflictsInSlot(appended), 1);
+  });
+
+  test('filterClosedScopeFindings covers Round 1, verify-runner, Round 1 targets, and mode-specific diff rules', () => {
+    const r1 = [
+      makeFinding({ id: 'BL-1', sourceKind: 'plan', plan: '05-01', requiredProperty: 'ReqA', severity: 'critical', preDowngradeSeverity: 'critical' }),
+      makeFinding({ id: 'CR-1', sourceKind: 'code', evidenceFile: 'src/a.ts', evidenceLine: 10, severity: 'critical', preDowngradeSeverity: 'critical' }),
+    ];
+
+    // Iteration 1 -> all inScope
+    const it1 = filterClosedScopeFindings(r1, { mode: 'code-review', iteration: 1, round1Findings: [] });
+    assert.equal(it1.inScope.length, 2);
+    assert.equal(it1.backlog.length, 0);
+
+    // Code-review Round 2: verify-runner + Round1 target + fixerDiff critical/warning -> inScope; fixerDiff info & unrelated -> backlog
+    const crFindings = [
+      makeFinding({ id: 'VR-1', dimension: 'verify-runner', evidenceFile: 'other.ts', severity: 'critical', preDowngradeSeverity: 'critical' }),
+      makeFinding({ id: 'CR-1', evidenceFile: 'src/a.ts', evidenceLine: 10 }),
+      makeFinding({ id: 'CR-NEW', evidenceFile: 'src/fixed.ts', evidenceLine: 5, severity: 'warning', preDowngradeSeverity: 'warning' }),
+      makeFinding({ id: 'IN-NEW', evidenceFile: 'src/fixed.ts', evidenceLine: 6, severity: 'info', preDowngradeSeverity: 'info' }),
+      makeFinding({ id: 'WR-OUT', evidenceFile: 'src/unrelated.ts', evidenceLine: 6, severity: 'critical', preDowngradeSeverity: 'critical' }),
+    ];
+    const crFiltered = filterClosedScopeFindings(crFindings, {
+      mode: 'code-review',
+      iteration: 2,
+      round1Findings: r1,
+      fixerDiffFiles: ['src\\fixed.ts'],
+    });
+    assert.deepEqual(crFiltered.inScope.map((f) => f.id), ['VR-1', 'CR-1', 'CR-NEW']);
+    assert.deepEqual(crFiltered.backlog.map((f) => f.id), ['IN-NEW', 'WR-OUT']);
+
+    // Plan-check Round 2: requiredProperty match -> inScope; critical in changed plan -> inScope; warning in changed plan -> backlog; critical in unchanged plan -> backlog
+    const planFindings = [
+      makeFinding({ id: 'BL-ALIAS', sourceKind: 'plan', plan: '05-09', requiredProperty: 'reqa', severity: 'warning', preDowngradeSeverity: 'warning' }),
+      makeFinding({ id: 'BL-CHG', sourceKind: 'plan', plan: '05-02', requiredProperty: 'newp', severity: 'critical', preDowngradeSeverity: 'critical' }),
+      makeFinding({ id: 'WR-CHG', sourceKind: 'plan', plan: '05-02', requiredProperty: 'newp2', severity: 'warning', preDowngradeSeverity: 'warning' }),
+      makeFinding({ id: 'BL-UNCHG', sourceKind: 'plan', plan: '05-03', requiredProperty: 'newp3', severity: 'critical', preDowngradeSeverity: 'critical' }),
+    ];
+    const planFiltered = filterClosedScopeFindings(planFindings, {
+      mode: 'plan-check',
+      iteration: 2,
+      round1Findings: r1,
+      planDiffFiles: ['.planning/phases/05/05-02-PLAN.md'],
+    });
+    assert.deepEqual(planFiltered.inScope.map((f) => f.id), ['BL-ALIAS', 'BL-CHG']);
+    assert.deepEqual(planFiltered.backlog.map((f) => f.id), ['WR-CHG', 'BL-UNCHG']);
+
+    // Plan-check Round 2 with empty planDiffFiles allows critical regression
+    const emptyDiffPlan = filterClosedScopeFindings(
+      [makeFinding({ id: 'BL-ANY', sourceKind: 'plan', plan: '05-03', requiredProperty: 'x', severity: 'critical', preDowngradeSeverity: 'critical' })],
+      { mode: 'plan-check', iteration: 2, round1Findings: [], planDiffFiles: [] },
+    );
+    assert.equal(emptyDiffPlan.inScope.length, 1);
+  });
+
+  test('state machine transitions, invalid-state guards, retry budget, conflicts, and escalations', () => {
+    const idle = createInitialLoopState('plan-check', { maxRounds: 2, maxTotalRetries: 1, zeroWarning: true });
+    assert.throws(() => recordCheckOutcome(idle, { kind: 'ok', slug: 's' }), /Cannot recordCheckOutcome from state IDLE/);
+    assert.throws(() => evaluateRound(idle, []), /Cannot evaluateRound from state IDLE/);
+    assert.throws(() => recordRevisionOutcome(idle, { kind: 'revised' }), /Cannot recordRevisionOutcome from state IDLE/);
+    assert.throws(() => resolveConflict(idle, 'x'), /Cannot resolveConflict from state IDLE/);
+    assert.throws(() => resolveEscalation(idle, 'proceed', 'x'), /Cannot resolveEscalation from state IDLE/);
+    assert.throws(() => retryFailedStep(idle), /Cannot retryFailedStep from state IDLE/);
+
+    const checking = startLoop(idle);
+    assert.throws(() => startLoop(checking), /Cannot startLoop from state CHECKING/);
+
+    // Check failure -> FAILED -> retry -> CHECKING -> fail again -> ESCALATED (budget exhausted)
+    const failed1 = recordCheckOutcome(checking, { kind: 'dispatch_failed', slug: 's', reason: 'timeout', detail: 'timed out' });
+    assert.equal(failed1.state, 'FAILED');
+    assert.equal(failed1.failedStep, 'CHECKING');
+    assert.equal(failed1.failureReason, 'timeout: timed out');
+    assert.throws(() => retryFailedStep(failed1, 'REVISING'), /Cannot retryFailedStep into REVISING; failed step was CHECKING/);
+    assert.throws(() => retryFailedStep({ ...failed1, failedStep: null }), /Cannot retryFailedStep: failedStep is unknown/);
+
+    const retried = retryFailedStep(failed1);
+    assert.equal(retried.state, 'CHECKING');
+    assert.equal(retried.retryCount, 1);
+
+    const failed2 = recordCheckOutcome(retried, { kind: 'dispatch_failed', slug: 's', reason: 'empty_output', detail: 'empty' });
+    const exhausted = retryFailedStep(failed2);
+    assert.equal(exhausted.state, 'ESCALATED');
+    assert.match(exhausted.escalationReason, /Retry budget exhausted \(1\/1\)/);
+
+    // evaluateRound: driftCount > 0 -> ESCALATED; openConflictsInSlot > 0 -> ESCALATED
+    const evalState = recordCheckOutcome(checking, { kind: 'ok', slug: 's' });
+    const driftEsc = evaluateRound(evalState, [makeFinding({ driftDetected: true, driftFields: ['severity'] })]);
+    assert.equal(driftEsc.state, 'ESCALATED');
+    assert.match(driftEsc.escalationReason, /Schema drift detected/);
+
+    const conflictEsc = evaluateRound(evalState, [], { openConflictsInSlot: 1 });
+    assert.equal(conflictEsc.state, 'ESCALATED');
+    assert.match(conflictEsc.escalationReason, /Open REVISION_CONFLICT entries/);
+
+    // zeroWarning: true with downgraded warning (info post, warning pre) -> REVISING, not CONVERGED
+    const revState = evaluateRound(evalState, [
+      makeFinding({ id: 'WR-1', severity: 'info', preDowngradeSeverity: 'warning', downgraded: true }),
+    ]);
+    assert.equal(revState.state, 'REVISING');
+    assert.equal(revState.prevIssueCount, 1);
+
+    // recordRevisionOutcome: failed, autoMode conflict, repeat conflict, 3rd conflict, revised
+    const revFailed = recordRevisionOutcome(revState, {
+      kind: 'failed',
+      status: { kind: 'dispatch_failed', slug: 's', reason: 'non_zero_exit', detail: 'exit 1' },
+    });
+    assert.equal(revFailed.state, 'FAILED');
+    assert.equal(revFailed.failedStep, 'REVISING');
+
+    const conflictObj = {
+      dimension: 'd',
+      target: 't',
+      requiredProperty: 'propA',
+      conflictsWith: 'c',
+      alternatives: 'a',
+    };
+    const autoEsc = recordRevisionOutcome({ ...revState, autoMode: true }, { kind: 'conflict', conflict: conflictObj });
+    assert.equal(autoEsc.state, 'ESCALATED');
+    assert.match(autoEsc.escalationReason, /unattended \(--auto\) mode/);
+
+    const c1 = recordRevisionOutcome(revState, { kind: 'conflict', conflict: conflictObj });
+    assert.equal(c1.state, 'CONFLICT');
+    const c1Resolved = resolveConflict(c1, 'resolved');
+    const cRepeat = recordRevisionOutcome(c1Resolved, { kind: 'conflict', conflict: conflictObj });
+    assert.equal(cRepeat.state, 'ESCALATED');
+    assert.match(cRepeat.escalationReason, /Conflict stalled on repeated required_property: propA/);
+
+    const c3 = recordRevisionOutcome({ ...revState, conflictCount: 2, previousConflictProperty: 'other' }, { kind: 'conflict', conflict: conflictObj });
+    assert.equal(c3.state, 'ESCALATED');
+    assert.match(c3.escalationReason, /Conflict cap reached \(3\/3\)/);
+
+    const nextRoundCheck = recordRevisionOutcome(revState, { kind: 'revised' });
+    assert.equal(nextRoundCheck.state, 'CHECKING');
+    assert.equal(nextRoundCheck.iteration, 2);
+    assert.equal(nextRoundCheck.retryCount, 0);
+
+    // Terminal state guards for recordAuditViolation & resolveEscalation('proceed')
+    const eval2 = recordCheckOutcome(nextRoundCheck, { kind: 'ok', slug: 's' });
+    const converged = evaluateRound(eval2, []);
+    assert.equal(converged.state, 'CONVERGED');
+    assert.throws(() => recordAuditViolation(converged, ['v']), /Cannot recordAuditViolation from terminal state CONVERGED/);
+
+    const esc = recordAuditViolation(revState, ['v1', 'v2']);
+    assert.equal(esc.state, 'ESCALATED');
+    assert.equal(esc.escalationReason, 'Write-role audit violation: v1; v2');
+
+    const proceeded = resolveEscalation(esc, 'proceed', 'accept');
+    assert.equal(proceeded.state, 'ESCALATED_PROCEEDED');
+    assert.throws(() => recordAuditViolation(proceeded, ['v']), /Cannot recordAuditViolation from terminal state ESCALATED_PROCEEDED/);
   });
 });
