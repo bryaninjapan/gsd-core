@@ -956,14 +956,18 @@ function listGitDirtyRelPaths(repoRoot) {
     }
     const out = [];
     const tokens = (res.stdout ?? '').split('\0');
-    for (let i = 0; i < tokens.length; i += 1) {
-        const entry = tokens[i];
+    let skipNext = false;
+    for (const entry of tokens) {
+        if (skipNext) {
+            skipNext = false;
+            continue;
+        }
         if (!entry || entry.length < 4)
             continue;
         const code = entry.slice(0, 2);
         out.push(entry.slice(3).replace(/\\/g, '/'));
         if (code[0] === 'R' || code[0] === 'C')
-            i += 1;
+            skipNext = true;
     }
     return { ok: true, files: out };
 }

@@ -1326,20 +1326,27 @@ describe('dispatch-lane mutation hardening round 2 (semi-pure logic)', () => {
     const { EventEmitter } = require('node:events');
     const childProcess = require('node:child_process');
     let killCalled = false;
-    t.mock.method(childProcess, 'spawn', () => {
-      const ee = new EventEmitter();
-      ee.pid = 0;
-      ee.stdout = new EventEmitter();
-      ee.stderr = new EventEmitter();
-      ee.stdin = { write: () => {}, end: () => {} };
-      ee.kill = () => { killCalled = true; };
-      return ee;
-    });
-    const watchdog = createAsyncWatchdogSpawn({ idleTimeoutMs: 40, pollIntervalMs: 10, totalTimeoutMs: 500 });
-    const wdRes = await watchdog('fake', [], { cwd: tmpDir });
-    assert.equal(killCalled, true);
-    assert.equal(wdRes.idleTimedOut, true);
-    assert.equal(wdRes.errorCode, 'ETIMEDOUT');
+    try {
+      t.mock.method(childProcess, 'spawn', () => {
+        const ee = new EventEmitter();
+        ee.pid = 0;
+        ee.stdout = new EventEmitter();
+        ee.stderr = new EventEmitter();
+        ee.stdin = { write: () => {}, end: () => {} };
+        ee.kill = () => {
+          killCalled = true;
+          setTimeout(() => ee.emit('close', null), 5).unref();
+        };
+        return ee;
+      });
+      const watchdog = createAsyncWatchdogSpawn({ idleTimeoutMs: 40, pollIntervalMs: 10, totalTimeoutMs: 500 });
+      const wdRes = await watchdog('fake', [], { cwd: tmpDir });
+      assert.equal(killCalled, true);
+      assert.equal(wdRes.idleTimedOut, true);
+      assert.equal(wdRes.errorCode, 'ETIMEDOUT');
+    } finally {
+      t.mock.restoreAll();
+    }
 
     // Checklist 6: configLoader throw + assembleRolePrompt missing agent file
     const configLoader = require('../gsd-core/bin/lib/config-loader.cjs');
