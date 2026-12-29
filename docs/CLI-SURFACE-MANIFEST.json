@@ -1157,6 +1157,7 @@
         "action": "value",
         "auto": "boolean",
         "contract": "value",
+        "entries": "value",
         "force": "boolean",
         "force-reason": "value",
         "json": "boolean",
@@ -1164,6 +1165,7 @@
         "model": "value",
         "phase": "value",
         "raw": "boolean",
+        "requirements": "value",
         "resolution": "value",
         "slot": "value"
       },
