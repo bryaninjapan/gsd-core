@@ -1037,3 +1037,147 @@ describe('dispatch-verify mutation hardening round 3 (advice checklist 1-5)', ()
     assert.match(asyncTo.findings[0].description, /failed \(timeout\):/);
   });
 });
+
+describe('dispatch-verify mutation hardening round 4 (mini checklist 1-7)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'init\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export function keepFn() {\n  const inner = 1;\n  return inner;\n}\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    execGit(['rm', '-r', '--cached', '--ignore-unmatch', '.planning'], { cwd: tmpDir });
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('items 1-3: parsePorcelainZPaths 1-char & empty, normalizeRepoRelPath ./, and truncateText non-string/trim', () => {
+    // Item 1: 1-char filename 'a' -> `?? a\0` (length === 4); clean tree -> empty stdout
+    fs.writeFileSync(path.join(tmpDir, 'a'), '1');
+    const oneCharRefusal = prepareWriteRoleGuard(tmpDir, { allowedPaths: ['a'] });
+    assert.equal(oneCharRefusal.ok, false);
+    assert.match(oneCharRefusal.error, /Working tree is not clean \(a\)/);
+
+    const oneCharAllowed = prepareWriteRoleGuard(tmpDir, {
+      allowedPaths: ['./a/b', 'a/b', './'],
+      expectedDirtyFiles: ['a'],
+    });
+    assert.equal(oneCharAllowed.ok, true);
+    // Item 2: normalizeRepoRelPath('./a/b') -> 'a/b', ('a/b') -> 'a/b', ('./') -> '.'
+    assert.deepEqual(oneCharAllowed.guard.allowedPaths, ['a/b', 'a/b', '']);
+
+    // Item 3: truncateText trims stderr and handles non-string stdout/stderr
+    const trimRes = runVerifyCommands(tmpDir, ['node -e "process.stderr.write(\'  padded-err  \\n\'); process.exit(2)"']);
+    assert.equal(trimRes.results[0].stdout, '');
+    assert.equal(trimRes.results[0].stderr, 'padded-err');
+
+    const missingRes = runVerifyCommands(path.join(tmpDir, 'missing-dir'), ['node -v']);
+    assert.equal(missingRes.results[0].stdout, '');
+    assert.ok(missingRes.results[0].stderr.length > 0);
+  });
+
+  test('item 4: detectPublicApiChanges +export, -export, and internal-only edit inside export function', () => {
+    const headBefore = execGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).stdout.trim();
+
+    // Internal-only edit inside `export function keepFn()` -> hunk header has `export function keepFn()` without +/- -> not violated
+    fs.writeFileSync(
+      path.join(tmpDir, 'src', 'app.ts'),
+      'export function keepFn() {\n  const inner = 2;\n  return inner;\n}\n',
+    );
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []), {
+      violated: false,
+      unauthorizedApiFiles: [],
+    });
+
+    // + only export line
+    fs.writeFileSync(
+      path.join(tmpDir, 'src', 'app.ts'),
+      'export function keepFn() {\n  const inner = 1;\n  return inner;\n}\nexport const added = 1;\n',
+    );
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/app.ts'],
+    });
+
+    // - only export line
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'function keepFn() {\n  const inner = 1;\n  return inner;\n}\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/app.ts'],
+    });
+  });
+
+  test('items 5-7: auditWriteRoleRound probeErrors, revertWriteRoleGuard diff/status matrix, and scopedRevertFiles dir walk', (t) => {
+    const childProcess = require('node:child_process');
+    const gRes = prepareWriteRoleGuard(tmpDir, { allowedPaths: ['src/app.ts'] });
+    assert.equal(gRes.ok, true);
+
+    // Item 7: nested dir d1/d2/d3/extra.ts with d1/keep.txt (tracked) vs empty d4/d5/extra.ts
+    fs.mkdirSync(path.join(tmpDir, 'd1', 'd2', 'd3'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'd1', 'keep.txt'), 'keep\n');
+    assert.equal(execGit(['add', 'd1/keep.txt'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'keep'], { cwd: tmpDir }).exitCode, 0);
+
+    const g2 = prepareWriteRoleGuard(tmpDir, { allowedPaths: ['README.md'] });
+    assert.equal(g2.ok, true);
+    fs.mkdirSync(path.join(tmpDir, 'd1', 'd2', 'd3'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'd1', 'd2', 'd3', 'extra.ts'), 'x');
+    fs.mkdirSync(path.join(tmpDir, 'd4', 'd5'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'd4', 'd5', 'extra.ts'), 'y');
+
+    const nestedAudit = auditWriteRoleRound(g2.guard);
+    assert.equal(nestedAudit.ok, false);
+    assert.equal(nestedAudit.reverted, true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'd1', 'keep.txt')), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'd1', 'd2')), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'd4')), false);
+    assert.equal(fs.existsSync(tmpDir), true);
+
+    // Item 6: revertWriteRoleGuard when diff fails (bad gitBefore) vs status fails -> returns false and skips revert
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'dirty-no-revert\n');
+    assert.equal(revertWriteRoleGuard({ ...g2.guard, gitBefore: '0000000000000000000000000000000000000000' }), false);
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'README.md'), 'utf8'), 'dirty-no-revert\n');
+
+    // Mock spawnSync to test Item 5 (diffExitCode=0 + status fail, diff fail with stderr trim/missing) and Item 6 (status fail with diff=0)
+    const realSpawnSync = childProcess.spawnSync.bind(childProcess);
+    let mockMode = 'diff-ok-status-fail';
+    t.mock.method(childProcess, 'spawnSync', (cmd, args, opts) => {
+      if (cmd === 'git' && Array.isArray(args)) {
+        if (mockMode === 'diff-ok-status-fail' && args[0] === 'status') {
+          return { status: 2, stdout: '', stderr: '  status-err  ' };
+        }
+        if (mockMode === 'diff-fail-no-stderr' && args[0] === 'diff') {
+          return { status: 3, stdout: '', stderr: undefined };
+        }
+        if (mockMode === 'diff-fail-with-stderr' && args[0] === 'diff') {
+          return { status: 4, stdout: '', stderr: '  diff-boom  \n' };
+        }
+      }
+      return realSpawnSync(cmd, args, opts);
+    });
+
+    assert.equal(revertWriteRoleGuard(g2.guard), false);
+
+    const statusFailAudit = auditWriteRoleRound(g2.guard);
+    assert.equal(statusFailAudit.ok, false);
+    assert.equal(statusFailAudit.reverted, false);
+    assert.ok(statusFailAudit.violations.includes('git status failed: status-err'));
+
+    mockMode = 'diff-fail-no-stderr';
+    const diffFailNoStderr = auditWriteRoleRound(g2.guard);
+    assert.equal(diffFailNoStderr.ok, false);
+    assert.equal(diffFailNoStderr.reverted, false);
+    assert.ok(diffFailNoStderr.violations.includes('git diff failed: '));
+
+    mockMode = 'diff-fail-with-stderr';
+    const diffFailStderr = auditWriteRoleRound(g2.guard);
+    assert.equal(diffFailStderr.ok, false);
+    assert.equal(diffFailStderr.reverted, false);
+    assert.ok(diffFailStderr.violations.includes('git diff failed: diff-boom'));
+  });
+});
