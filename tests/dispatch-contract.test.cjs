@@ -2002,3 +2002,145 @@ describe('dispatch-contract mutation hardening round 4 (advice checklist 1-5)', 
     assert.equal(byId.get('IN-04').evidenceFile, undefined);
   });
 });
+
+describe('dispatch-contract mutation hardening round 5 (micro checklist 1-5)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempProject();
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('micro 1-2: downgradeOneLevel (critical/warning/info) & verifyPlanFindingEvidence 4-combo', () => {
+    const phaseDir = path.join(tmpDir, '.planning', 'phases', '05-micro');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(phaseDir, '05-01-PLAN.md'), '# Plan\n', 'utf8');
+
+    // Micro 1: critical -> warning, warning -> info, info -> info (no downgrade)
+    const dCrit = verifyFindingEvidence(
+      makeFinding({ id: 'CR-D', severity: 'critical', preDowngradeSeverity: 'critical', description: 'no cite', evidenceFile: undefined, evidenceLine: undefined }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(dCrit.severity, 'warning');
+    assert.equal(dCrit.preDowngradeSeverity, 'critical');
+    assert.equal(dCrit.downgraded, true);
+    assert.equal(dCrit.evidenceStatus, 'downgraded');
+
+    const dWarn = verifyFindingEvidence(
+      makeFinding({ id: 'WR-D', severity: 'warning', preDowngradeSeverity: 'warning', description: 'no cite', evidenceFile: undefined, evidenceLine: undefined }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(dWarn.severity, 'info');
+    assert.equal(dWarn.preDowngradeSeverity, 'warning');
+    assert.equal(dWarn.downgraded, true);
+    assert.equal(dWarn.evidenceStatus, 'downgraded');
+
+    const dInfo = verifyFindingEvidence(
+      makeFinding({ id: 'IN-D', severity: 'info', preDowngradeSeverity: 'info', description: 'no cite', evidenceFile: undefined, evidenceLine: undefined }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(dInfo.severity, 'info');
+    assert.equal(dInfo.preDowngradeSeverity, 'info');
+    assert.equal(dInfo.downgraded, false);
+    assert.equal(dInfo.evidenceStatus, 'verified');
+
+    // Micro 2: verifyPlanFindingEvidence missing plan / missing requiredProperty / whitespace description / all present
+    const pMissingPlan = verifyFindingEvidence(
+      makeFinding({ id: 'P1', sourceKind: 'plan', plan: undefined, requiredProperty: 'rp', description: 'ok', evidenceFile: undefined, evidenceLine: undefined }),
+      { phaseDir },
+    );
+    assert.equal(pMissingPlan.downgraded, true);
+    assert.equal(pMissingPlan.downgradeReason, 'missing plan, required_property, or description');
+
+    const pMissingProp = verifyFindingEvidence(
+      makeFinding({ id: 'P2', sourceKind: 'plan', plan: '05-01', requiredProperty: '', description: 'ok', evidenceFile: undefined, evidenceLine: undefined }),
+      { phaseDir },
+    );
+    assert.equal(pMissingProp.downgraded, true);
+    assert.equal(pMissingProp.downgradeReason, 'missing plan, required_property, or description');
+
+    const pBlankDesc = verifyFindingEvidence(
+      makeFinding({ id: 'P3', sourceKind: 'plan', plan: '05-01', requiredProperty: 'rp', description: '   \t ', evidenceFile: undefined, evidenceLine: undefined }),
+      { phaseDir },
+    );
+    assert.equal(pBlankDesc.downgraded, true);
+    assert.equal(pBlankDesc.downgradeReason, 'missing plan, required_property, or description');
+
+    const pOk = verifyFindingEvidence(
+      makeFinding({ id: 'P4', sourceKind: 'plan', plan: '05-01', requiredProperty: 'rp', description: 'ok', evidenceFile: undefined, evidenceLine: undefined }),
+      { phaseDir },
+    );
+    assert.equal(pOk.downgraded, false);
+    assert.equal(pOk.evidenceStatus, 'verified');
+    assert.equal(pOk.downgradeReason, undefined);
+  });
+
+  test('micro 3-5: parseCheckOutput exact fields, trackFindingRecurrence consumed/alias guard, and openFindingToNormalized driftFields', () => {
+    // Micro 3: exact field-by-field assertions on parseCheckOutput
+    assert.deepEqual(parseCheckOutput('plan-check', ''), {
+      ok: false,
+      reason: 'unparseable_output',
+      detail: 'Empty check output',
+    });
+    assert.deepEqual(parseCheckOutput('plan-check', '   \n'), {
+      ok: false,
+      reason: 'unparseable_output',
+      detail: 'Empty check output',
+    });
+    assert.deepEqual(parseCheckOutput('plan-check', 'unstructured prose'), {
+      ok: false,
+      reason: 'unparseable_output',
+      detail: 'Plan check output contained neither ## Issues entries nor an explicit PASS marker',
+    });
+    assert.deepEqual(parseCheckOutput('code-review', 'unstructured prose'), {
+      ok: false,
+      reason: 'unparseable_output',
+      detail: 'Code review output contained neither ### CR/BL/WR/IN-NN findings nor an explicit clean/pass marker',
+    });
+    assert.deepEqual(parseCheckOutput('plan-check', '## Result\nPASSED'), {
+      ok: true,
+      findings: [],
+      explicitPass: true,
+    });
+    assert.deepEqual(parseCheckOutput('code-review', '## Summary\nCLEAN'), {
+      ok: true,
+      findings: [],
+      explicitPass: true,
+    });
+
+    // Micro 4: exact ID consumed vs unconsumed vs alias fallback vs no match
+    const prev = [
+      makeFinding({ id: 'A', evidenceFile: 'src/a.ts', evidenceLine: 1, dimension: 'sec', recurrence: 2 }),
+      makeFinding({ id: 'X', evidenceFile: 'src/a.ts', evidenceLine: 2, dimension: 'sec', recurrence: 5 }),
+    ];
+    const curr = [
+      makeFinding({ id: 'A', evidenceFile: 'src/a.ts', evidenceLine: 1, dimension: 'sec' }),
+      makeFinding({ id: 'A', evidenceFile: 'src/a.ts', evidenceLine: 2, dimension: 'sec' }),
+      makeFinding({ id: 'Z', evidenceFile: 'src/z.ts', evidenceLine: 1, dimension: 'sec' }),
+    ];
+    const tracked = trackFindingRecurrence(prev, curr);
+    assert.deepEqual(tracked.map((f) => f.recurrence), [3, 6, 1]);
+
+    // Micro 5: openFindingToNormalized driftFields === [] on valid carried findings
+    const phaseDir = path.join(tmpDir, '.planning', 'phases', '05-open-micro');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(phaseDir, '05-REVIEW.pass-1.md'),
+      ['---', 'status: issues_found', '---', '### CR-01: Valid', 'src/a.ts:1 bug', ''].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(phaseDir, '05-REVIEW.md'),
+      ['---', 'status: issues_found', '---', ''].join('\n'),
+      'utf8',
+    );
+    const loaded = loadOpenFindingsWithHistory(phaseDir);
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.findings.length, 1);
+    assert.equal(loaded.findings[0].driftDetected, false);
+    assert.deepEqual(loaded.findings[0].driftFields, []);
+  });
+});
