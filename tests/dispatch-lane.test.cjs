@@ -1754,7 +1754,353 @@ describe('dispatch-lane mutation hardening round 3 (controller, executeDispatchR
       assert.equal(resE.idleTimedOut, true);
       assert.equal(resE.errorCode, 'ETIMEDOUT');
     } finally {
+      t.mock.timers.reset();
       t.mock.restoreAll();
     }
+  });
+});
+
+describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', () => {
+  let tmpDir;
+  let phaseDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    phaseDir = path.join(tmpDir, '.planning', 'phases', '05-lane4');
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 1;\n');
+    fs.writeFileSync(path.join(phaseDir, '05-01-PLAN.md'), '# Plan\n');
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'config.json'),
+      JSON.stringify({
+        workflow: {
+          dispatch_loop: {
+            enabled: true,
+            zero_warning: false,
+            max_rounds: 3,
+            max_fixer_files: 5,
+            max_total_retries: 2,
+            allow_empty_verify: true,
+            verify_commands: [],
+          },
+        },
+        review: {
+          timeouts: { opencode: 300_000 },
+          models: { opencode: 'nararouter/gpt-6-luna-free' },
+        },
+      }),
+    );
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('checklist 1 & 3: planWithPrompt argv flags, over-cap refusal, resolveLanePlan fail & non-spawn transport', async (t) => {
+    const cfg = readDispatchLoopConfig(tmpDir);
+    const stateFile = path.join(phaseDir, 'DISPATCH-STATE.json');
+
+    // 1) Read-only role injects --standalone --auto --agent plan; write role injects --standalone --auto WITHOUT --agent plan
+    let roArgv = [];
+    const roOut = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'check',
+      config: cfg,
+      openFindings: [],
+      readOnlyAgentSupported: true,
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async (_bin, argv) => {
+        roArgv = argv;
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(roOut.dispatchStatus.kind, 'ok');
+    assert.equal(roArgv[0], 'run');
+    assert.ok(roArgv.includes('--standalone'));
+    assert.ok(roArgv.includes('--auto'));
+    assert.ok(roArgv.includes('--agent'));
+    assert.ok(roArgv.includes('plan'));
+
+    let wrArgv = [];
+    const wrOut = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'revise',
+      config: cfg,
+      openFindings: [],
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async (_bin, argv) => {
+        wrArgv = argv;
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: 'revised' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(wrOut.dispatchStatus.kind, 'ok');
+    assert.equal(wrArgv[0], 'run');
+    assert.ok(wrArgv.includes('--standalone'));
+    assert.ok(wrArgv.includes('--auto'));
+    assert.equal(wrArgv.includes('--agent'), false);
+
+    // 2) refuseIfOverCap triggered via review.max_prompt_tokens = 10
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'config.json'),
+      JSON.stringify({
+        workflow: { dispatch_loop: { enabled: true, allow_empty_verify: true } },
+        review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' }, max_prompt_tokens: 10 },
+      }),
+    );
+    const overCap = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'check',
+      config: cfg,
+      openFindings: [],
+      readOnlyAgentSupported: true,
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+    });
+    assert.equal(overCap.dispatchStatus.kind, 'dispatch_failed');
+    assert.equal(overCap.dispatchStatus.reason, 'unavailable');
+    assert.match(overCap.dispatchStatus.detail, /prompt|cap|token/i);
+
+    // 3) Restore config.json (remove max_prompt_tokens: 10) and mock resolveLanePlan: fail & non-spawn transport
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'config.json'),
+      JSON.stringify({
+        workflow: { dispatch_loop: { enabled: true, allow_empty_verify: true } },
+        review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } },
+      }),
+    );
+    const laneInv = require('../gsd-core/bin/lib/review-lane-invocation.cjs');
+    const origResolveLanePlan = laneInv.resolveLanePlan;
+    const origApplyPromptOverride = laneInv.applyPromptOverride;
+    let planMockMode = 'fail';
+    try {
+      t.mock.method(laneInv, 'resolveLanePlan', () => {
+        if (planMockMode === 'fail') return { ok: false, reason: 'bad_plan', detail: 'no model' };
+        return { ok: true, plan: { transport: 'http', url: 'http://localhost', body: '{}', argv: [] } };
+      });
+      t.mock.method(laneInv, 'applyPromptOverride', (p) => p);
+
+      const badPlan = await executeDispatchRole({
+        repoRoot: tmpDir,
+        phaseDir,
+        stateFilePath: stateFile,
+        role: 'check',
+        config: cfg,
+        openFindings: [],
+        readOnlyAgentSupported: true,
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(badPlan.dispatchStatus.kind, 'dispatch_failed');
+      assert.equal(badPlan.dispatchStatus.detail, 'bad_plan: no model');
+
+      planMockMode = 'http';
+      const httpPlan = await executeDispatchRole({
+        repoRoot: tmpDir,
+        phaseDir,
+        stateFilePath: stateFile,
+        role: 'check',
+        config: cfg,
+        openFindings: [],
+        readOnlyAgentSupported: true,
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(httpPlan.dispatchStatus.kind, 'dispatch_failed');
+      assert.equal(httpPlan.dispatchStatus.detail, 'Unsupported lane transport "http" (expected spawn)');
+    } finally {
+      t.mock.restoreAll();
+      laneInv.resolveLanePlan = origResolveLanePlan;
+      laneInv.applyPromptOverride = origApplyPromptOverride;
+    }
+  });
+
+  test('checklist 2 & 5: acquireControllerLock staleMs exact boundary + steal race & UTF-8 4MiB truncation slice', async (t) => {
+    // Checklist 2: exact staleMs boundary (mtimeMs === now - staleMs -> throws; now - staleMs - 1 -> steals)
+    const lockDir = path.join(phaseDir, 'lock-b');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockPath = path.join(lockDir, 'DISPATCH-LOOP.lock');
+    const staleMs = 1000;
+
+    fs.writeFileSync(lockPath, '999999:1:dead\n');
+    const stNow = fs.statSync(lockPath).mtimeMs;
+    try {
+      t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: stNow + staleMs });
+      // Exact equality (Date.now() - mtimeMs === staleMs <= staleMs) -> throws!
+      assert.throws(() => acquireControllerLock(lockDir, 100, { staleMs }), /Another dispatch-loop controller holds lock/);
+
+      // 1ms past staleMs -> steals! Wait: .steal lock with alive PID -> throws!
+      t.mock.timers.tick(1);
+      const stealPath = `${lockPath}.steal`;
+      fs.writeFileSync(stealPath, `${process.pid}:1:alive\n`);
+      assert.throws(() => acquireControllerLock(lockDir, 100, { staleMs }), /Another dispatch-loop controller holds lock/);
+
+      // Remove .steal -> now 1ms past staleMs succeeds!
+      fs.unlinkSync(stealPath);
+      const rel = acquireControllerLock(lockDir, 100, { staleMs });
+      rel();
+    } finally {
+      t.mock.timers.reset();
+      t.mock.restoreAll();
+    }
+
+    // Checklist 5: UTF-8 4MiB capture cap (remain > 0 partial multi-byte slice + remain === 0 drop)
+    const { EventEmitter } = require('node:events');
+    const childProcess = require('node:child_process');
+    try {
+      t.mock.method(childProcess, 'spawn', () => {
+        const ee = new EventEmitter();
+        ee.pid = 0;
+        ee.stdout = new EventEmitter();
+        ee.stderr = new EventEmitter();
+        ee.stdin = { write: () => {}, end: () => {} };
+        ee.kill = () => {};
+        queueMicrotask(() => {
+          const nearCap = 'a'.repeat(4 * 1024 * 1024 - 2);
+          ee.stdout.emit('data', nearCap);
+          ee.stdout.emit('data', 'éé'); // 2-byte char sliced cleanly to 2 bytes at 4MiB cap
+          ee.stdout.emit('data', 'ignored'); // stdoutBytes >= MAX_CAPTURE_BYTES
+          ee.stderr.emit('data', nearCap);
+          ee.stderr.emit('data', 'éé');
+          ee.stderr.emit('data', 'ignored');
+          ee.emit('close', 0);
+        });
+        return ee;
+      });
+      const wd = createAsyncWatchdogSpawn({ idleTimeoutMs: 500, totalTimeoutMs: 1000 });
+      const res = await wd('fake', [], { cwd: tmpDir });
+      assert.equal(res.status, 0);
+      assert.equal(Buffer.byteLength(res.stdout, 'utf8'), 4 * 1024 * 1024);
+      assert.equal(Buffer.byteLength(res.stderr, 'utf8'), 4 * 1024 * 1024);
+      assert.equal(res.stdout.endsWith('é'), true);
+      assert.equal(res.stdout.includes('ignored'), false);
+    } finally {
+      t.mock.restoreAll();
+    }
+  });
+
+  test('checklist 4 & 6: verifySkipped 4-combo truth table & verifyCreatedDirty + fixerOnlyDirtyFiles across rounds', async () => {
+    const { createInitialLoopState, saveDispatchState } = require('../gsd-core/bin/lib/dispatch/loop.cjs');
+
+    // Checklist 4: 4-combination truth table on terminal CONVERGED state
+    const combos = [
+      [{ verifySkipped: false, verify_skipped: false }, true, false],
+      [{ verifySkipped: true }, true, true],
+      [{ verify_skipped: true }, true, true],
+      [{}, true, false],
+    ];
+    let idx = 0;
+    for (const [flags, expOk, expSkipped] of combos) {
+      idx += 1;
+      const d = path.join(tmpDir, '.planning', 'phases', `05-vs-${idx}`);
+      fs.mkdirSync(d, { recursive: true });
+      saveDispatchState(path.join(d, 'DISPATCH-STATE.json'), {
+        ...createInitialLoopState('plan-check', { zeroWarning: false, maxRounds: 3, maxTotalRetries: 2 }),
+        state: 'CONVERGED',
+        configSnapshot: { verifyCommands: [], allowEmptyVerify: true, maxFixerFiles: 5 },
+        ...flags,
+      });
+      const r = await runDispatchLoopController({
+        repoRoot: tmpDir,
+        phaseDir: d,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(r.ok, expOk);
+      assert.equal(r.verifySkipped, expSkipped);
+    }
+
+    // Checklist 6: verify creates dirty file + fixer modifies src/app.ts in R1 -> both tracked separately into R2
+    fs.writeFileSync(path.join(tmpDir, 'base.txt'), 'base\n');
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'config.json'),
+      JSON.stringify({
+        workflow: {
+          dispatch_loop: {
+            enabled: true,
+            zero_warning: false,
+            max_rounds: 3,
+            max_fixer_files: 5,
+            max_total_retries: 2,
+            verify_commands: ['node -v > verify-artifact.txt'],
+          },
+        },
+        review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } },
+      }),
+    );
+
+    let call = 0;
+    const dirtyRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'code-review',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        call += 1;
+        if (call === 1) {
+          return {
+            status: 0,
+            stdout: `${JSON.stringify({
+              type: 'text',
+              part: { text: '### CR-01: Fix val\nsrc/app.ts:1 fix value\n' },
+            })}\n`,
+            stderr: '',
+            idleTimedOut: false,
+          };
+        }
+        if (call === 2) {
+          fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 2;\n');
+          return {
+            status: 0,
+            stdout: `${JSON.stringify({ type: 'text', part: { text: 'fixed' } })}\n`,
+            stderr: '',
+            idleTimedOut: false,
+          };
+        }
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: '## Summary\nNo issues found.\n' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(
+      dirtyRes.ok,
+      true,
+      JSON.stringify({
+        err: dirtyRes.error,
+        esc: dirtyRes.state?.escalationReason,
+        fail: dirtyRes.state?.failureReason,
+      }),
+    );
+    assert.equal(dirtyRes.state.state, 'CONVERGED');
+    assert.ok(dirtyRes.state.verifyDirtyFiles.includes('verify-artifact.txt'));
+    assert.ok(dirtyRes.state.expectedDirtyFiles.includes('src/app.ts'));
+    assert.ok(dirtyRes.state.expectedDirtyFiles.includes('verify-artifact.txt'));
+    assert.ok(dirtyRes.state.expectedDirtyFiles.includes('base.txt'));
   });
 });
