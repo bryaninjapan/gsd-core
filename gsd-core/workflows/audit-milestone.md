@@ -108,6 +108,8 @@ From each phase's VERIFICATION.md, when it has one, extract:
 
 Run `gsd_run dispatch-loop logbook-audit --json ${GSD_WS:+--ws=${GSD_WS##* }}` (if `.planning/phases/*/DISPATCH-LOGBOOK.jsonl` exists) to aggregate all `--force` override entries across phases and surface any torn/corrupt logbook tails before milestone sign-off.
 
+When `workflow.dispatch_loop.enabled` is `true` (or `.planning/INTEGRATION-CONTRACT.json` exists), generate the integration contract and run `gsd_run dispatch-loop integration-check --model "<model>"` to produce `.planning/INTEGRATION-CHECK.md` with mechanically verified `file:line` citations before finalizing the milestone audit.
+
 With phase context collected:
 
 Extract `MILESTONE_REQ_IDS` from REQUIREMENTS.md traceability table — all REQ-IDs assigned to phases in this milestone.

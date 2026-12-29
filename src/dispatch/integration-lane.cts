@@ -263,6 +263,7 @@ export async function runIntegrationCheckLane(opts: {
   const outPath = opts.outputPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CHECK_FILENAME);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
+  const stderrTail = (res.stderr ?? '').trim().slice(-2000);
   const report = [
     '# Integration Check Report',
     '',
@@ -274,6 +275,9 @@ export async function runIntegrationCheckLane(opts: {
     '',
     ...(failures.length > 0
       ? ['## Failures', ...failures.map((f) => `- ${f}`), '']
+      : []),
+    ...(verdict === 'FAIL' && stderrTail.length > 0
+      ? ['## Checker Stderr (tail)', '', '```text', stderrTail, '```', '']
       : []),
     '## Checker Output',
     '',

@@ -127,18 +127,21 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
     assert.match(badLineRes.failures.join('\n'), /exceeds file line count/);
     assert.equal(path.basename(badLineRes.outputPath), INTEGRATION_CHECK_FILENAME);
 
-    // 2) Non-existent file src/fake.cts:1 -> FAIL
+    // 2) Non-existent file src/fake.cts:1 + stderr -> FAIL with stderr tail
     const fakeFileRes = await runIntegrationCheckLane({
       repoRoot: dir,
       model: 'nararouter/gpt-6-luna-free',
       asyncSpawn: async () => ({
-        status: 0,
+        status: 1,
         stdout: 'Verified src/fake.cts:1\nVERDICT: PASS\n',
-        stderr: '',
+        stderr: 'simulated checker stderr failure',
       }),
     });
     assert.equal(fakeFileRes.ok, false);
     assert.match(fakeFileRes.failures.join('\n'), /does not exist/);
+    const failReport = fs.readFileSync(fakeFileRes.outputPath, 'utf8');
+    assert.match(failReport, /## Checker Stderr \(tail\)/);
+    assert.match(failReport, /simulated checker stderr failure/);
 
     // 3) Valid file:line + VERDICT: PASS -> PASS
     const passRes = await runIntegrationCheckLane({
