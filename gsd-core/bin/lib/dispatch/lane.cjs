@@ -249,7 +249,7 @@ function probeOpenCodeReadOnly(binary = 'opencode') {
     };
 }
 function killProcessTree(pid, fallbackKill) {
-    if (typeof pid !== 'number' || pid <= 0) {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
         fallbackKill();
         return;
     }
@@ -264,7 +264,14 @@ function killProcessTree(pid, fallbackKill) {
         return;
     }
     try {
-        process.kill(-pid, 'SIGKILL');
+        // Second guard prevents Stryker mutations of the outer guard (e.g. pid <= 0 -> pid < 0)
+        // from calling process.kill(-0, 'SIGKILL'), which signals the entire process group (SIGKILL 137).
+        if (typeof pid === 'number' && pid > 0) {
+            process.kill(-pid, 'SIGKILL');
+        }
+        else {
+            fallbackKill();
+        }
     }
     catch {
         fallbackKill();
