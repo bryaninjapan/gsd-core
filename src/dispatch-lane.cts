@@ -726,6 +726,22 @@ export interface ExecuteRoleOutcome {
   readonly rawOutput: string;
   readonly touchedFiles: readonly string[];
   readonly guardViolation?: string;
+  readonly sessionId?: string;
+}
+
+function extractOpenCodeSessionId(rawStdout: string): string | undefined {
+  for (const line of rawStdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { sessionID?: unknown; session_id?: unknown };
+      if (typeof parsed.sessionID === 'string' && parsed.sessionID.trim()) return parsed.sessionID.trim();
+      if (typeof parsed.session_id === 'string' && parsed.session_id.trim()) return parsed.session_id.trim();
+    } catch {
+      /* ignore non-JSON lines */
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -1004,6 +1020,7 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
   };
   const dispatchStatus = mapLaneOutcomeToDispatchStatus(laneResult, execOutcome);
 
+  const sessionId = extractOpenCodeSessionId(captured.stdout);
   const audit = auditWriteRoleRound(guardPrep.guard);
   if (!audit.ok) {
     const revertedOk = audit.reverted || revertWriteRoleGuard(guardPrep.guard);
@@ -1055,6 +1072,7 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
     dispatchStatus,
     rawOutput: extractedOutput,
     touchedFiles: audit.touchedFiles,
+    ...(sessionId ? { sessionId } : {}),
   };
 }
 
@@ -1572,6 +1590,20 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
           lockLost = true;
           throw new Error('Controller lock lost during check role (aborting fail-closed)');
         }
+        if (checkOutcome.sessionId) {
+          state = {
+            ...state,
+            opencodeSessions: [
+              ...(state.opencodeSessions ?? []),
+              {
+                round: state.iteration,
+                role: checkRole,
+                sessionId: checkOutcome.sessionId,
+                timestamp: new Date().toISOString(),
+              },
+            ],
+          };
+        }
 
         if (checkOutcome.guardViolation) {
           state = recordAuditViolation(state, [checkOutcome.guardViolation]);
@@ -1675,6 +1707,20 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
         if (!isControllerLockHeld()) {
           lockLost = true;
           throw new Error('Controller lock lost during write role (aborting fail-closed)');
+        }
+        if (writeOutcome.sessionId) {
+          state = {
+            ...state,
+            opencodeSessions: [
+              ...(state.opencodeSessions ?? []),
+              {
+                round: state.iteration,
+                role: writeRole,
+                sessionId: writeOutcome.sessionId,
+                timestamp: new Date().toISOString(),
+              },
+            ],
+          };
         }
 
         if (writeOutcome.guardViolation) {

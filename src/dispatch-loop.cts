@@ -77,6 +77,12 @@ export interface DispatchLoopState {
     readonly mode: LoopMode;
     readonly reason: string;
   }[];
+  readonly opencodeSessions?: readonly {
+    readonly round: number;
+    readonly role: string;
+    readonly sessionId: string;
+    readonly timestamp: string;
+  }[];
   readonly configSnapshot?: {
     readonly verifyCommands: readonly string[];
     readonly allowEmptyVerify: boolean;
@@ -188,6 +194,22 @@ function isArbitrationEntryShape(v: unknown): boolean {
   );
 }
 
+function isOpenCodeSessionShape(v: unknown): boolean {
+  if (!v || typeof v !== 'object') return false;
+  const s = v as Record<string, unknown>;
+  return (
+    typeof s.round === 'number' &&
+    Number.isInteger(s.round) &&
+    s.round >= 0 &&
+    typeof s.role === 'string' &&
+    s.role.trim().length > 0 &&
+    typeof s.sessionId === 'string' &&
+    s.sessionId.trim().length > 0 &&
+    typeof s.timestamp === 'string' &&
+    s.timestamp.trim().length > 0
+  );
+}
+
 function isForcedRunShape(v: unknown): boolean {
   if (!v || typeof v !== 'object') return false;
   const r = v as Record<string, unknown>;
@@ -279,6 +301,8 @@ export function loadDispatchStateStrict(stateFilePath: string): LoadDispatchStat
         !parsed.verifyDirtyFiles.every((p) => typeof p === 'string'))) ||
     (parsed.forcedRuns !== undefined &&
       (!Array.isArray(parsed.forcedRuns) || !parsed.forcedRuns.every(isForcedRunShape))) ||
+    (parsed.opencodeSessions !== undefined &&
+      (!Array.isArray(parsed.opencodeSessions) || !parsed.opencodeSessions.every(isOpenCodeSessionShape))) ||
     (parsed.configSnapshot !== undefined &&
       (!parsed.configSnapshot ||
         typeof parsed.configSnapshot !== 'object' ||
