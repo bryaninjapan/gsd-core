@@ -13,6 +13,8 @@ const {
   executeDispatchRole,
   readDispatchLoopConfig,
   strictReadDispatchLoopConfig,
+  resolveDispatchIsolationOrAbort,
+  acquireControllerLock,
   runDispatchLoopController,
 } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
 
@@ -1028,5 +1030,327 @@ describe('dispatch-lane mutation hardening round 1 (pure logic)', () => {
     assert.equal(reviseProtectsSummary.dispatchStatus.kind, 'dispatch_failed');
     assert.match(reviseProtectsSummary.guardViolation, /Protected planning files modified/);
     assert.equal(fs.readFileSync(path.join(phaseDir, '05-01-SUMMARY.md'), 'utf8').trim(), '# Summary');
+  });
+});
+
+describe('dispatch-lane mutation hardening round 2 (semi-pure logic)', () => {
+  let tmpDir;
+  let phaseDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    phaseDir = path.join(tmpDir, '.planning', 'phases', '05-lane2');
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 1;\n');
+    fs.writeFileSync(path.join(phaseDir, '05-01-PLAN.md'), '# Plan\n');
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'config.json'),
+      JSON.stringify({
+        workflow: {
+          dispatch_loop: {
+            enabled: true,
+            zero_warning: false,
+            max_rounds: 3,
+            verify_commands: ['node -e "process.exit(0)"'],
+          },
+        },
+        review: {
+          timeouts: { opencode: 300_000 },
+          models: { opencode: 'nararouter/gpt-6-luna-free' },
+        },
+      }),
+    );
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('checklist 1: resolveDispatchIsolationOrAbort override & spawnSync subprocess branches', (t) => {
+    // Override branches
+    assert.deepEqual(
+      resolveDispatchIsolationOrAbort(tmpDir, () => ({ ok: false, mode: 'unknown' })),
+      { ok: false, mode: 'unknown', reason: 'isolation mode unknown (fail-closed)' },
+    );
+    assert.deepEqual(
+      resolveDispatchIsolationOrAbort(tmpDir, () => ({ ok: false, mode: 'none', reason: 'custom-fail' })),
+      { ok: false, mode: 'unknown', reason: 'custom-fail' },
+    );
+    const mainRepoWt = resolveDispatchIsolationOrAbort(tmpDir, () => ({ ok: true, mode: 'harness-worktree' }));
+    assert.equal(mainRepoWt.ok, false);
+    assert.equal(mainRepoWt.mode, 'unknown');
+    assert.match(mainRepoWt.reason, /Worktree mode "harness-worktree" requires linked worktree/);
+
+    assert.deepEqual(
+      resolveDispatchIsolationOrAbort(tmpDir, () => ({ ok: true, mode: 'orchestrator-worktree' }), true),
+      { ok: true, mode: 'orchestrator-worktree' },
+    );
+
+    // Linked worktree (.git is a file) succeeds without allowNonWorktreeForTest
+    const linkedDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'gsd-wt-'));
+    try {
+      fs.writeFileSync(path.join(linkedDir, '.git'), 'gitdir: /tmp/main/.git/worktrees/wt1\n');
+      assert.deepEqual(
+        resolveDispatchIsolationOrAbort(linkedDir, () => ({ ok: true, mode: 'harness-worktree' })),
+        { ok: true, mode: 'harness-worktree' },
+      );
+    } finally {
+      cleanup(linkedDir);
+    }
+
+    // Non-override spawnSync path
+    const childProcess = require('node:child_process');
+    const realSpawnSync = childProcess.spawnSync.bind(childProcess);
+    let mockRes = { status: 0, stdout: '{"isolation":"none"}', stderr: '' };
+    t.mock.method(childProcess, 'spawnSync', (cmd, args, opts) => {
+      if (Array.isArray(args) && args.includes('inspect-dispatch-isolation')) {
+        return mockRes;
+      }
+      return realSpawnSync(cmd, args, opts);
+    });
+
+    assert.deepEqual(resolveDispatchIsolationOrAbort(tmpDir), { ok: true, mode: 'none' });
+
+    mockRes = { status: 0, stdout: '{"isolation":"harness-worktree","isWorktree":true}', stderr: '' };
+    assert.deepEqual(resolveDispatchIsolationOrAbort(tmpDir), { ok: true, mode: 'harness-worktree' });
+
+    mockRes = { status: 0, stdout: '{"isolation":"orchestrator-worktree","isWorktree":false}', stderr: '' };
+    const notWt = resolveDispatchIsolationOrAbort(tmpDir);
+    assert.equal(notWt.ok, false);
+    assert.match(notWt.reason, /requires running inside an isolated worktree/);
+
+    mockRes = { status: 0, stdout: '{"isolation":"weird"}', stderr: '' };
+    assert.deepEqual(resolveDispatchIsolationOrAbort(tmpDir), {
+      ok: false,
+      mode: 'unknown',
+      reason: 'Unsupported or unknown dispatch-isolation: weird',
+    });
+
+    mockRes = { status: 0, stdout: '{bad json', stderr: '' };
+    const badJson = resolveDispatchIsolationOrAbort(tmpDir);
+    assert.equal(badJson.ok, false);
+    assert.match(badJson.reason, /Invalid dispatch-isolation JSON:/);
+
+    mockRes = { status: 2, stdout: '', stderr: 'cli-err' };
+    assert.deepEqual(resolveDispatchIsolationOrAbort(tmpDir), {
+      ok: false,
+      mode: 'unknown',
+      reason: 'dispatch-isolation query failed: cli-err',
+    });
+
+    mockRes = { error: new Error('enoent'), status: null, stdout: '', stderr: '' };
+    assert.deepEqual(resolveDispatchIsolationOrAbort(tmpDir), {
+      ok: false,
+      mode: 'unknown',
+      reason: 'dispatch-isolation query failed: enoent',
+    });
+  });
+
+  test('checklist 2: listGitDirtyRelPaths error fallbacks and R/C/length-3 porcelain parsing', async (t) => {
+    const childProcess = require('node:child_process');
+    const realSpawnSync = childProcess.spawnSync.bind(childProcess);
+    let gitStatusMock = null;
+    t.mock.method(childProcess, 'spawnSync', (cmd, args, opts) => {
+      if (cmd === 'git' && Array.isArray(args) && args[0] === 'status' && gitStatusMock !== null) {
+        return gitStatusMock;
+      }
+      return realSpawnSync(cmd, args, opts);
+    });
+
+    let idx = 0;
+    for (const [mockVal, expectedPattern] of [
+      [{ error: new Error('git-enoent'), status: null, stdout: '', stderr: '' }, /git status failed: git-enoent/],
+      [{ status: 2, stdout: '', stderr: '  bad-repo  ' }, /git status failed: bad-repo/],
+      [{ status: 3, stdout: '', stderr: '' }, /git status failed: exit 3/],
+      [{ status: null, stdout: '', stderr: '' }, /git status failed: exit unknown/],
+    ]) {
+      idx += 1;
+      const subPhase = path.join(tmpDir, '.planning', 'phases', `05-giterr-${idx}`);
+      fs.mkdirSync(subPhase, { recursive: true });
+      fs.writeFileSync(path.join(subPhase, '05-01-PLAN.md'), '# Plan\n');
+      gitStatusMock = mockVal;
+      const res = await runDispatchLoopController({
+        repoRoot: tmpDir,
+        phaseDir: subPhase,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? res.state?.failureReason ?? res.state?.escalationReason ?? '', expectedPattern);
+    }
+
+    // R/C/length-3/empty porcelain tokens
+    gitStatusMock = {
+      status: 0,
+      stdout: 'R  src/new-r.ts\0src/old-r.ts\0C  src/new-c.ts\0src/old-c.ts\0?? a\0\0abc\0',
+      stderr: '',
+    };
+    const okRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+        stderr: '',
+        idleTimedOut: false,
+      }),
+    });
+    assert.equal(okRes.ok, true);
+    assert.deepEqual(okRes.state.roundBaselineDirtyFiles, ['src/new-r.ts', 'src/new-c.ts', 'a']);
+  });
+
+  test('checklist 3: parseRevisionConflictFromOutput valid with/without alternatives and malformed rejections', async () => {
+    const runWithReviseOut = async (reviseStdout) => {
+      const subPhase = path.join(tmpDir, '.planning', 'phases', `05-conf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+      fs.mkdirSync(subPhase, { recursive: true });
+      fs.writeFileSync(path.join(subPhase, '05-01-PLAN.md'), '# Plan\n');
+      let call = 0;
+      return runDispatchLoopController({
+        repoRoot: tmpDir,
+        phaseDir: subPhase,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          call += 1;
+          if (call === 1) {
+            return {
+              status: 0,
+              stdout: `${JSON.stringify({
+                type: 'text',
+                part: {
+                  text: '## Issues\n- id: BL-1\n  severity: BLOCKER\n  plan: 05-01\n  required_property: PropX\n  description: Missing\n',
+                },
+              })}\n`,
+              stderr: '',
+              idleTimedOut: false,
+            };
+          }
+          if (call === 2) {
+            return {
+              status: 0,
+              stdout: `${JSON.stringify({ type: 'text', part: { text: reviseStdout } })}\n`,
+              stderr: '',
+              idleTimedOut: false,
+            };
+          }
+          return {
+            status: 0,
+            stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+            stderr: '',
+            idleTimedOut: false,
+          };
+        },
+      });
+    };
+
+    // 1) Valid with alternatives
+    const withAlts = await runWithReviseOut(
+      'REVISION_CONFLICT scope/plan01 — required_property: PropX | conflicts with: D1 | alternatives: Option B\n',
+    );
+    assert.equal(withAlts.state.state, 'CONFLICT');
+    assert.deepEqual(withAlts.state.pendingConflict, {
+      dimension: 'scope',
+      target: 'plan01',
+      requiredProperty: 'PropX |',
+      conflictsWith: 'D1 |',
+      alternatives: 'Option B',
+    });
+
+    // 2) Valid without alternatives -> alternatives: ''
+    const noAlts = await runWithReviseOut(
+      'REVISION_CONFLICT scope/05-01 — required_property: PropX | conflicts with: D-1\n',
+    );
+    assert.equal(noAlts.state.state, 'CONFLICT');
+    assert.equal(noAlts.state.pendingConflict.alternatives, '');
+
+    // 3) Malformed (missing required_property, missing header, empty requiredProperty, empty conflictsWith) -> not CONFLICT, proceeds to round 2 -> CONVERGED
+    for (const badOut of [
+      'REVISION_CONFLICT scope/05-01 — conflicts with: D-1\n',
+      'no header required_property: PropX conflicts with: D-1\n',
+      'REVISION_CONFLICT scope/05-01 — required_property:   conflicts with: D-1\n',
+      'REVISION_CONFLICT scope/05-01 — required_property: PropX conflicts with:   \n',
+    ]) {
+      const res = await runWithReviseOut(badOut);
+      assert.equal(res.state.state, 'CONVERGED', `Expected malformed conflict to be ignored: ${badOut}`);
+      assert.equal(res.state.pendingConflict, null);
+    }
+  });
+
+  test('checklist 4-6: acquireControllerLock 4-combo + stale steal, killProcessTree pid guard, and config/prompt residuals', async (t) => {
+    // Checklist 4: fresh/expired × alive/dead 4-combo
+    const lockDir = path.join(phaseDir, 'lock-test');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockPath = path.join(lockDir, 'DISPATCH-LOOP.lock');
+
+    // Fresh + dead PID (999999) -> throws
+    fs.writeFileSync(lockPath, '999999:1:dead\n');
+    assert.throws(() => acquireControllerLock(lockDir, 1000, { staleMs: 60_000 }), /Another dispatch-loop controller holds lock/);
+
+    // Expired + alive PID (process.pid) -> throws
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.writeFileSync(lockPath, `${process.pid}:1:alive\n`);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    assert.throws(() => acquireControllerLock(lockDir, 1000, { staleMs: 1000 }), /Another dispatch-loop controller holds lock/);
+
+    // Fresh + alive PID -> throws
+    fs.writeFileSync(lockPath, `${process.pid}:1:alive\n`);
+    assert.throws(() => acquireControllerLock(lockDir, 1000, { staleMs: 60_000 }), /Another dispatch-loop controller holds lock/);
+
+    // Expired + dead PID (999999) + stale .steal lock -> steals both, writes token, and releases cleanly
+    const stealPath = `${lockPath}.steal`;
+    fs.writeFileSync(lockPath, '999999:1:dead\n');
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    fs.writeFileSync(stealPath, '-5:1:neg\n');
+    fs.utimesSync(stealPath, oldTime, oldTime);
+
+    let capturedToken = '';
+    const release = acquireControllerLock(lockDir, 1000, {
+      staleMs: 1000,
+      onToken: (tok) => { capturedToken = tok; },
+    });
+    assert.ok(capturedToken.startsWith(`${process.pid}:`));
+    assert.equal(fs.readFileSync(lockPath, 'utf8').trim(), capturedToken);
+    release();
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // Checklist 5: killProcessTree pid <= 0 / undefined calls fallbackKill (child.kill('SIGKILL'))
+    const { EventEmitter } = require('node:events');
+    const childProcess = require('node:child_process');
+    let killCalled = false;
+    t.mock.method(childProcess, 'spawn', () => {
+      const ee = new EventEmitter();
+      ee.pid = 0;
+      ee.stdout = new EventEmitter();
+      ee.stderr = new EventEmitter();
+      ee.stdin = { write: () => {}, end: () => {} };
+      ee.kill = () => { killCalled = true; };
+      return ee;
+    });
+    const watchdog = createAsyncWatchdogSpawn({ idleTimeoutMs: 40, pollIntervalMs: 10, totalTimeoutMs: 500 });
+    const wdRes = await watchdog('fake', [], { cwd: tmpDir });
+    assert.equal(killCalled, true);
+    assert.equal(wdRes.idleTimedOut, true);
+    assert.equal(wdRes.errorCode, 'ETIMEDOUT');
+
+    // Checklist 6: configLoader throw + assembleRolePrompt missing agent file
+    const configLoader = require('../gsd-core/bin/lib/config-loader.cjs');
+    t.mock.method(configLoader, 'loadConfig', () => { throw new Error('disk-boom'); });
+    assert.deepEqual(strictReadDispatchLoopConfig(tmpDir), {
+      ok: false,
+      error: 'Failed to load config: disk-boom',
+    });
+    assert.throws(
+      () => assembleRolePrompt({ repoRoot: tmpDir, phaseDir, role: 'bogus-role', zeroWarning: false, openFindings: [] }),
+      TypeError,
+    );
   });
 });
