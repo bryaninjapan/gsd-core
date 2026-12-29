@@ -1181,3 +1181,138 @@ describe('dispatch-verify mutation hardening round 4 (mini checklist 1-7)', () =
     assert.ok(diffFailStderr.violations.includes('git diff failed: diff-boom'));
   });
 });
+
+describe('dispatch-verify mutation hardening round 5 (micro checklist 1-6)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'init\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'const x = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    execGit(['rm', '-r', '--cached', '--ignore-unmatch', '.planning'], { cwd: tmpDir });
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('micro 1-2: normalizeRepoRelPath backslash/trim & auditAndRestoreProtectedSnapshots 4-combo states', () => {
+    // Micro 1: 'a\\b\\c' -> 'a/b/c', ' a/b ' -> 'a/b'
+    const gNorm = prepareWriteRoleGuard(tmpDir, { allowedPaths: ['a\\b\\c', ' a/b '] });
+    assert.equal(gNorm.ok, true);
+    assert.deepEqual(gNorm.guard.allowedPaths, ['a/b/c', 'a/b']);
+
+    // Micro 2: 4 combinations of existed & content
+    const p1 = '.planning/S1.md';
+    const p2 = '.planning/S2.md';
+    const p3 = '.planning/S3.md';
+    const p4 = '.planning/S4.md';
+    fs.writeFileSync(path.join(tmpDir, p1), 'orig-1');
+    fs.writeFileSync(path.join(tmpDir, p2), 'orig-2');
+    const s1 = captureProtectedSnapshots(tmpDir, [p1])[0];
+    const s2 = { ...captureProtectedSnapshots(tmpDir, [p2])[0], content: null };
+    const s3 = captureProtectedSnapshots(tmpDir, [p3])[0]; // existed: false
+    const s4 = captureProtectedSnapshots(tmpDir, [p4])[0]; // existed: false
+
+    fs.writeFileSync(path.join(tmpDir, p1), 'tampered-1');
+    fs.writeFileSync(path.join(tmpDir, p2), 'tampered-2');
+    fs.writeFileSync(path.join(tmpDir, p3), 'created-3');
+
+    const audit = auditAndRestoreProtectedSnapshots(tmpDir, [s1, s2, s3, s4]);
+    assert.deepEqual(audit, { violated: true, modifiedPaths: [p1, p2, p3] });
+    assert.equal(fs.readFileSync(path.join(tmpDir, p1), 'utf8'), 'orig-1');
+    assert.equal(fs.readFileSync(path.join(tmpDir, p2), 'utf8'), 'tampered-2');
+    assert.equal(fs.existsSync(path.join(tmpDir, p3)), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, p4)), false);
+  });
+
+  test('micro 3-6: parsePorcelainZPaths R/C, snapshotDir exact paths, safePath=null, and status-fail fallback arrays', (t) => {
+    const childProcess = require('node:child_process');
+    const realSpawnSync = childProcess.spawnSync.bind(childProcess);
+
+    // Micro 4: '..' vs '../sib' vs inside-repo unignored 'sub/snap'
+    const parentSnap = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true, snapshotDir: path.dirname(tmpDir) });
+    assert.equal(parentSnap.ok, true);
+    assert.equal(parentSnap.guard.snapshotDir, path.dirname(tmpDir));
+
+    const sibPath = path.join(path.dirname(tmpDir), `sib-${Date.now()}`);
+    try {
+      const sibSnap = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true, snapshotDir: sibPath });
+      assert.equal(sibSnap.ok, true);
+      assert.equal(sibSnap.guard.snapshotDir, sibPath);
+    } finally {
+      cleanup(sibPath);
+    }
+
+    const insideFail = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true, snapshotDir: path.join(tmpDir, 'sub', 'snap') });
+    assert.deepEqual(insideFail, {
+      ok: false,
+      error: 'snapshotDir inside repoRoot must be gitignored: sub/snap',
+    });
+
+    const baseGuardRes = prepareWriteRoleGuard(tmpDir, { allowedPaths: ['src/app.ts'] });
+    assert.equal(baseGuardRes.ok, true);
+
+    // Mock spawnSync for Micro 3 (R & C porcelain entries), Micro 5 (safePath=null), Micro 6 (status fail -> empty arrays)
+    let mode = 'rc';
+    t.mock.method(childProcess, 'spawnSync', (cmd, args, opts) => {
+      if (cmd === 'git' && Array.isArray(args)) {
+        if (mode === 'rc' && args[0] === 'status') {
+          return {
+            status: 0,
+            stdout: 'R  src/new-r.ts\0src/old-r.ts\0C  src/new-c.ts\0src/old-c.ts\0',
+            stderr: '',
+          };
+        }
+        if (mode === 'escape-status' && args[0] === 'status') {
+          return { status: 0, stdout: 'M  ../escape.ts\0', stderr: '' };
+        }
+        if (mode === 'escape-untracked' && args[0] === 'status') {
+          return { status: 0, stdout: '?? ../escape-u.ts\0', stderr: '' };
+        }
+        if (mode === 'status-fail-with-stdout' && args[0] === 'status') {
+          return { status: 2, stdout: 'M  ignored.ts\0?? untracked.ts\0', stderr: 'status-boom' };
+        }
+      }
+      return realSpawnSync(cmd, args, opts);
+    });
+
+    // Micro 3: R & C entries skip old path token
+    const rcGuard = prepareWriteRoleGuard(tmpDir, {
+      allowAnyPath: true,
+      expectedDirtyFiles: ['src/new-r.ts', 'src/new-c.ts'],
+    });
+    assert.equal(rcGuard.ok, true);
+    assert.deepEqual(rcGuard.guard.baselineDirtyFiles, ['src/new-r.ts', 'src/new-c.ts']);
+
+    // Micro 5a: scopedRevertFiles safePath=null -> reverted: false + exact violation
+    mode = 'escape-status';
+    const escAudit = auditWriteRoleRound(baseGuardRes.guard);
+    assert.equal(escAudit.ok, false);
+    assert.equal(escAudit.reverted, false);
+    assert.ok(escAudit.violations.includes('Unauthorized files modified outside allowedPaths: ../escape.ts'));
+    assert.ok(escAudit.violations.includes('Scoped revert failed for one or more modified files'));
+
+    // Micro 5b: detectPublicApiChanges untracked safePath=null -> exact unauthorizedApiFiles
+    mode = 'escape-untracked';
+    assert.deepEqual(detectPublicApiChanges(tmpDir, baseGuardRes.guard.gitBefore, ['../escape-u.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['../escape-u.ts'],
+    });
+
+    // Micro 6: status fail ignores stdout and falls back to empty tracked/untracked arrays
+    mode = 'status-fail-with-stdout';
+    const statusFailRes = auditWriteRoleRound(baseGuardRes.guard);
+    assert.deepEqual(statusFailRes, {
+      ok: false,
+      reverted: false,
+      violations: ['git status failed: status-boom'],
+      touchedFiles: [],
+      untrackedFiles: [],
+    });
+  });
+});
