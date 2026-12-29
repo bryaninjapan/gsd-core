@@ -106,7 +106,7 @@ function buildIntegrationContract(opts) {
 function extractFileLineCitations(text) {
     const citations = [];
     const seen = new Set();
-    const re = /(?:^|[\s(`"'\[])([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?=$|[\s)`"',;:\].])/gm;
+    const re = /(?:^|[\s(`"'\[])([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?=$|[\s)`"',;:\].-])/gm;
     let match;
     while ((match = re.exec(text)) !== null) {
         const filePath = match[1].replace(/\\/g, '/');
@@ -167,7 +167,8 @@ async function runIntegrationCheckLane(opts) {
         agentPrompt,
         '',
         '## Integration Contract (`.planning/INTEGRATION-CONTRACT.json`)',
-        'Verify each contract entry end-to-end and cite real `file:line` evidence for every claim.',
+        'Verify each contract entry end-to-end and cite real `file:line` evidence for every claim (use single-line `path/to/file.ext:123` format).',
+        'Note: `.planning/` is gitignored, so glob/grep tools will skip it; read `.planning/*` files directly by path if needed, and do not mark `.planning/` files as missing based on glob/grep.',
         'End with `VERDICT: PASS` or `VERDICT: FAIL`.',
         '',
         '```json',

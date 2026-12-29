@@ -154,7 +154,12 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
     assert.equal(passRes.verdict, 'PASS');
     assert.equal(passRes.verifiedCitations.length, 1);
 
-    // 4) Path traversal check
+    // 4) Path traversal check & line-range citation extraction
+    const rangeCitations = extractFileLineCitations('Checked src/real.cts:1-2.');
+    assert.deepEqual(
+      rangeCitations.map((c) => c.raw),
+      ['src/real.cts:1'],
+    );
     const traversal = verifyFileLineCitations(dir, extractFileLineCitations('../secret.txt:1'));
     assert.equal(traversal.ok, false);
     assert.match(traversal.failures[0], /escapes repoRoot/);
