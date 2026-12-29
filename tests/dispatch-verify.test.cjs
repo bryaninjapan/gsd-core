@@ -802,3 +802,238 @@ describe('dispatch-verify mutation hardening round 2 (exact assertions)', () => 
     }
   });
 });
+
+describe('dispatch-verify mutation hardening round 3 (advice checklist 1-5)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'init\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'const x = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'mod.js'), 'const y = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    execGit(['rm', '-r', '--cached', '--ignore-unmatch', '.planning'], { cwd: tmpDir });
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('checklist 1: restoreFromSnapshotDir manifest validation table leaves target untouched', () => {
+    const snapDir = createTempProject();
+    try {
+      const target = path.join(tmpDir, 'src', 'app.ts');
+      const beforeContent = fs.readFileSync(target, 'utf8');
+      const rel = 'src/app.ts';
+      const validKey = crypto.createHash('sha256').update(rel).digest('hex').slice(0, 16);
+      const buf = Buffer.from('new');
+      const validHash = crypto.createHash('sha256').update(buf).digest('hex');
+      fs.writeFileSync(path.join(snapDir, `${validKey}.bak`), buf);
+
+      const cases = [
+        { relPath: 123, existed: false, hash: null, key: validKey },
+        { relPath: null, existed: false, hash: null, key: validKey },
+        { relPath: rel, existed: false, hash: null, key: 123 },
+        { relPath: rel, existed: false, hash: null, key: null },
+        { relPath: rel, existed: false, hash: null, key: validKey.slice(0, 15) },
+        { relPath: rel, existed: false, hash: null, key: `${validKey}0` },
+        { relPath: rel, existed: false, hash: null, key: validKey.toUpperCase() },
+        { relPath: rel, existed: false, hash: null, key: `${validKey.slice(0, 15)}g` },
+        { relPath: rel, existed: true, hash: 123, key: validKey },
+        { relPath: rel, existed: true, hash: null, key: validKey },
+        { relPath: rel, existed: true, hash: validHash.slice(0, 63), key: validKey },
+        { relPath: rel, existed: true, hash: `${validHash}0`, key: validKey },
+        { relPath: rel, existed: true, hash: validHash.toUpperCase(), key: validKey },
+        { relPath: rel, existed: true, hash: `${validHash.slice(0, 63)}z`, key: validKey },
+      ];
+      const manifestPath = path.join(snapDir, 'manifest.json');
+      for (const entry of cases) {
+        fs.writeFileSync(manifestPath, JSON.stringify({ entries: [entry] }));
+        assert.deepEqual(restoreFromSnapshotDir(tmpDir, snapDir), { ok: false, restored: [] });
+        assert.equal(fs.readFileSync(target, 'utf8'), beforeContent);
+      }
+    } finally {
+      cleanup(snapDir);
+    }
+  });
+
+  test('checklist 2: restoreFromSnapshotDir rollback on mid-restore failure and rollbackErrors throw', (t) => {
+    const snapDir = createTempProject();
+    try {
+      // 1) Entry 1 existed=true on absent file (hadPrev=false) + Entry 2 existed=false on existing file (hadPrev=true)
+      //    + Entry 3 fails on directory -> Entry 1 unlinked, Entry 2 recreated!
+      const f1 = 'new-from-snap.txt';
+      const f2 = 'was-present.txt';
+      const f3 = 'dir-target';
+      fs.writeFileSync(path.join(tmpDir, f2), 'prev-f2');
+      fs.mkdirSync(path.join(tmpDir, f3), { recursive: true });
+
+      const b1 = Buffer.from('snap-f1');
+      const b3 = Buffer.from('snap-f3');
+      const k1 = crypto.createHash('sha256').update(f1).digest('hex').slice(0, 16);
+      const k2 = crypto.createHash('sha256').update(f2).digest('hex').slice(0, 16);
+      const k3 = crypto.createHash('sha256').update(f3).digest('hex').slice(0, 16);
+      fs.writeFileSync(path.join(snapDir, `${k1}.bak`), b1);
+      fs.writeFileSync(path.join(snapDir, `${k3}.bak`), b3);
+
+      const manifestPath = path.join(snapDir, 'manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          entries: [
+            { relPath: f1, existed: true, hash: crypto.createHash('sha256').update(b1).digest('hex'), key: k1 },
+            { relPath: f2, existed: false, hash: null, key: k2 },
+            { relPath: f3, existed: true, hash: crypto.createHash('sha256').update(b3).digest('hex'), key: k3 },
+          ],
+        }),
+      );
+
+      const rb = restoreFromSnapshotDir(tmpDir, snapDir);
+      assert.deepEqual(rb, { ok: false, restored: [] });
+      assert.equal(fs.existsSync(path.join(tmpDir, f1)), false);
+      assert.equal(fs.readFileSync(path.join(tmpDir, f2), 'utf8'), 'prev-f2');
+
+      // 2) Rollback itself fails -> throws Error('restoreFromSnapshotDir failed (...) and rollback failed (...)')
+      const origUnlink = fs.unlinkSync.bind(fs);
+      t.mock.method(fs, 'unlinkSync', (p) => {
+        if (String(p).endsWith(f1)) {
+          throw new Error('unlink-denied');
+        }
+        return origUnlink(p);
+      });
+      assert.throws(
+        () => restoreFromSnapshotDir(tmpDir, snapDir),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes('restoreFromSnapshotDir failed') &&
+          err.message.includes('and rollback failed') &&
+          err.message.includes('new-from-snap.txt: unlink-denied'),
+      );
+    } finally {
+      cleanup(snapDir);
+    }
+  });
+
+  test('checklist 3: detectPublicApiChanges export regex positive/negative (+/- lines)', () => {
+    const headBefore = execGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).stdout.trim();
+
+    // Negative: non-export lines in tracked .ts
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'const x = 1;\nconst exported = 2;\n// export const c = 3;\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []), {
+      violated: false,
+      unauthorizedApiFiles: [],
+    });
+
+    // Positive + lines for every EXPORT_SIGNATURE_RE alternative
+    const exportLines = [
+      'export default function d() {}',
+      "export * from './other';",
+      'export { x };',
+      'export declare const d: number;',
+      'export abstract class A {}',
+      'export async function af() {}',
+      'export interface I {}',
+      'export type T = string;',
+      'export enum E { A }',
+      'export = 42;',
+    ];
+    for (const line of exportLines) {
+      fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), `const x = 1;\n${line}\n`);
+      const res = detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []);
+      assert.deepEqual(res, { violated: true, unauthorizedApiFiles: ['src/app.ts'] }, `Expected violation for +${line}`);
+    }
+
+    // Positive + and - exports.bar = in .js
+    fs.writeFileSync(path.join(tmpDir, 'src', 'mod.js'), 'const y = 1;\nexports.bar = 1;\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/mod.js'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/mod.js'],
+    });
+    assert.equal(execGit(['add', 'src/mod.js'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'add exports.bar'], { cwd: tmpDir }).exitCode, 0);
+    const headWithBar = execGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).stdout.trim();
+    fs.writeFileSync(path.join(tmpDir, 'src', 'mod.js'), 'const y = 1;\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headWithBar, ['src/mod.js'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/mod.js'],
+    });
+  });
+
+  test('checklist 4: prepareWriteRoleGuard snapshotDir boundaries, staged/root untracked revert, and probeErrors', () => {
+    // 1) snapshotDir === repoRoot -> fail-closed
+    const eqSnap = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true, snapshotDir: tmpDir });
+    assert.equal(eqSnap.ok, false);
+    assert.match(eqSnap.error, /snapshotDir inside repoRoot must be gitignored:/);
+
+    // 2) snapshotDir === parent ('..') and sibling ('../snap-sib') -> allowed
+    const parentSnap = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true, snapshotDir: path.dirname(tmpDir) });
+    assert.equal(parentSnap.ok, true);
+    const sibDir = path.join(path.dirname(tmpDir), `snap-sib-${Date.now()}`);
+    try {
+      const sibSnap = prepareWriteRoleGuard(tmpDir, { allowAnyPath: true, snapshotDir: sibDir });
+      assert.equal(sibSnap.ok, true);
+    } finally {
+      cleanup(sibDir);
+    }
+
+    // 3) Staged edit + untracked file directly at repoRoot (dir === resolvedRoot, ancestor loop does not touch repoRoot)
+    const g = prepareWriteRoleGuard(tmpDir, { allowedPaths: ['README.md'] });
+    assert.equal(g.ok, true);
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'staged-change\n');
+    assert.equal(execGit(['add', 'src/app.ts'], { cwd: tmpDir }).exitCode, 0);
+    fs.writeFileSync(path.join(tmpDir, 'root-extra.txt'), 'extra');
+    const stagedAudit = auditWriteRoleRound(g.guard);
+    assert.equal(stagedAudit.ok, false);
+    assert.equal(stagedAudit.reverted, true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'root-extra.txt')), false);
+    assert.equal(fs.existsSync(tmpDir), true);
+
+    // 4) Non-git repoRoot -> probeErrors populate violations and reverted=false
+    const nonGit = createTempProject();
+    try {
+      const probeFail = auditWriteRoleRound({ ...g.guard, repoRoot: nonGit });
+      assert.equal(probeFail.ok, false);
+      assert.equal(probeFail.reverted, false);
+      assert.ok(probeFail.violations.some((v) => v.startsWith('git rev-parse HEAD failed:')));
+      assert.ok(probeFail.violations.some((v) => v.startsWith('git diff failed:')));
+      assert.ok(probeFail.violations.some((v) => v.startsWith('git status failed:')));
+    } finally {
+      cleanup(nonGit);
+    }
+  });
+
+  test('checklist 5: runVerifyCommands & runVerifyCommandsAsync error.message fallback, exit-err, and timeout hashes', async () => {
+    const missingDir = path.join(tmpDir, 'missing-cwd');
+    const cmd = 'node -v';
+    const expectedErrId = `VR-${crypto.createHash('sha256').update(`${cmd}:exit-err`).digest('hex').slice(0, 8)}`;
+
+    const syncErr = runVerifyCommands(missingDir, [cmd]);
+    assert.equal(syncErr.passed, false);
+    assert.equal(syncErr.results[0].exitCode, null);
+    assert.equal(syncErr.results[0].timedOut, false);
+    assert.ok(syncErr.results[0].stderr.length > 0);
+    assert.equal(syncErr.findings[0].id, expectedErrId);
+    assert.equal(syncErr.findings[0].title, `Verify command failed: ${cmd}`);
+    assert.match(syncErr.findings[0].description, /failed \(exit-err\):/);
+
+    const asyncErr = await runVerifyCommandsAsync(missingDir, [cmd]);
+    assert.equal(asyncErr.passed, false);
+    assert.equal(asyncErr.results[0].exitCode, null);
+    assert.equal(asyncErr.results[0].stdout, '');
+    assert.ok(asyncErr.results[0].stderr.length > 0);
+    assert.equal(asyncErr.findings[0].id, expectedErrId);
+    assert.match(asyncErr.findings[0].description, /failed \(exit-err\):/);
+
+    const timeoutCmd = 'node -e "setTimeout(() => {}, 5000)"';
+    const expectedTimeoutId = `VR-${crypto.createHash('sha256').update(`${timeoutCmd}:timeout`).digest('hex').slice(0, 8)}`;
+    const asyncTo = await runVerifyCommandsAsync(tmpDir, [timeoutCmd], { timeoutMs: SHORT_VERIFY_TIMEOUT_MS });
+    assert.equal(asyncTo.passed, false);
+    assert.equal(asyncTo.results[0].timedOut, true);
+    assert.equal(asyncTo.results[0].exitCode, null);
+    assert.equal(asyncTo.findings[0].id, expectedTimeoutId);
+    assert.match(asyncTo.findings[0].description, /failed \(timeout\):/);
+  });
+});
