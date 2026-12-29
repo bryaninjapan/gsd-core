@@ -1752,3 +1752,253 @@ describe('dispatch-contract mutation hardening round 3', () => {
     assert.equal(parseCheckOutput('plan-check', '## result\npassed').ok, true);
   });
 });
+
+describe('dispatch-contract mutation hardening round 4 (advice checklist 1-5)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempProject();
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('checklist 1: hasExplicitPassMarker negation alternatives, positive markers, CRITICAL:/BLOCKER:, and ? questions', () => {
+    const negations = [
+      'NOT PASSED',
+      'NOT YET PASSED',
+      'NOT CLEAN',
+      'NOT YET CLEAN',
+      'NEVER PASSED',
+      'FAILED',
+      'FAILING',
+      'BLOCKER REMAIN',
+      'BLOCKERS REMAIN',
+      'ISSUE REMAIN',
+      'ISSUES REMAIN',
+      'STILL BROKEN',
+      'BUT NOW',
+      'NO LONGER',
+      'UNRESOLVED',
+      'CRITICAL: secret',
+      'BLOCKER: bug',
+      'PASSED?',
+      'CLEAN?',
+      'LGTM?',
+    ];
+    for (const neg of negations) {
+      const r1 = parseCheckOutput('plan-check', `## Result\nPASSED\n${neg}`);
+      assert.equal(r1.ok, false, `Expected plan-check rejection for "${neg}"`);
+      const r2 = parseCheckOutput('code-review', `## Summary\nCLEAN\n${neg}`);
+      assert.equal(r2.ok, false, `Expected code-review rejection for "${neg}"`);
+    }
+
+    // Word boundary positive check: RESOLVED (contains 'resolved', not 'unresolved') & CRITICAL without ':'
+    const posBoundary = parseCheckOutput('plan-check', '## Result\nPASSED\nAll items RESOLVED\nCRITICAL path ok');
+    assert.equal(posBoundary.ok, true);
+    assert.equal(posBoundary.explicitPass, true);
+
+    for (const marker of ['VERIFICATION PASSED', 'PASSED', 'NO ISSUES', 'NO ISSUES FOUND', '0 ISSUES']) {
+      const r = parseCheckOutput('plan-check', `## Result\n${marker}`);
+      assert.equal(r.ok, true, `Expected plan-check pass for ${marker}`);
+      assert.equal(r.explicitPass, true);
+    }
+    for (const marker of ['NO ISSUES', 'NO ISSUES FOUND', '0 ISSUES', 'CLEAN', 'PASSED', 'LGTM']) {
+      const r = parseCheckOutput('code-review', `## Summary\n${marker}`);
+      assert.equal(r.ok, true, `Expected code-review pass for ${marker}`);
+      assert.equal(r.explicitPass, true);
+    }
+  });
+
+  test('checklist 2: hasExplicitPassMarker heading swaps, non-adjacent pass line, quote sandwiches, and empty heading', () => {
+    const rejections = [
+      ['plan-check', '## Summary\nPASSED'],
+      ['code-review', '## Result\nPASSED'],
+      ['plan-check', '## Result\nSome prose\nPASSED'],
+      ['code-review', '## Summary\nSome prose\nCLEAN'],
+      ['plan-check', '"\nstatus: passed'],
+      ['plan-check', 'status: passed\n"'],
+      ['plan-check', "'\nstatus: passed"],
+      ['plan-check', "status: passed\n'"],
+      ['plan-check', '`\nstatus: clean'],
+      ['plan-check', 'status: clean\n`'],
+      ['plan-check', '## Result'],
+      ['code-review', '## Summary'],
+    ];
+    for (const [mode, text] of rejections) {
+      const r = parseCheckOutput(mode, text);
+      assert.equal(r.ok, false, `Expected rejection for ${mode}: ${text}`);
+    }
+
+    for (const statusLine of ['status: passed', 'STATUS: PASSED.', 'status: clean', 'STATUS: CLEAN.']) {
+      const r = parseCheckOutput('code-review', statusLine);
+      assert.equal(r.ok, true, `Expected pass for ${statusLine}`);
+      assert.equal(r.explicitPass, true);
+    }
+  });
+
+  test('checklist 3: parsePlanIssuesToFindings field table (level fallback, drift isolation, quotes, bracketed case)', () => {
+    const md = [
+      '- severity: BLOCKER',
+      '  description: Outside Issues ignored',
+      '## Issues',
+      '- level: WARNING',
+      '  description: Level fallback',
+      '- severity: ""',
+      '  description: Missing severity only',
+      '- severity: INFO',
+      '  description: ""',
+      '- severity: HIGH',
+      '  description: Drifted severity only',
+      '- id: WR-01',
+      '  severity: BLOCKER',
+      '  description: WR with BLOCKER',
+      '- id: WR-02',
+      '  severity: CRITICAL',
+      '  description: WR with CRITICAL',
+      '- id: IN-01',
+      '  severity: BLOCKER',
+      '  description: IN with BLOCKER',
+      '- id: IN-02',
+      '  severity: CRITICAL',
+      '  description: IN with CRITICAL',
+      '- id: BL-03',
+      '  severity: BLOCKER',
+      '  dimension: custom-sec',
+      '  title: "Quoted Title"',
+      "  description: 'Single Quoted Desc'",
+      '- [blocker] Lowercase blocker',
+      '- [warning] Lowercase warning',
+      '- [info] Lowercase info',
+      '## Notes',
+      '- severity: BLOCKER',
+      '  description: After Issues ignored',
+    ].join('\n');
+
+    const res = parsePlanIssuesToFindings(md);
+    assert.equal(res.length, 12);
+
+    // 0: level fallback
+    assert.equal(res[0].severity, 'warning');
+    assert.equal(res[0].dimension, 'plan-check');
+    assert.equal('title' in res[0], false);
+    assert.equal(res[0].driftDetected, false);
+
+    // 1: missingSeverity only
+    assert.equal(res[1].severity, 'critical');
+    assert.equal(res[1].preDowngradeSeverity, 'critical');
+    assert.equal(res[1].driftDetected, true);
+    assert.deepEqual(res[1].driftFields, ['severity']);
+
+    // 2: missingDesc only
+    assert.equal(res[2].severity, 'critical');
+    assert.equal(res[2].preDowngradeSeverity, 'critical');
+    assert.equal(res[2].driftDetected, true);
+    assert.deepEqual(res[2].driftFields, ['description']);
+
+    // 3: drifted severity only
+    assert.equal(res[3].severity, 'critical');
+    assert.equal(res[3].preDowngradeSeverity, 'critical');
+    assert.equal(res[3].driftDetected, true);
+    assert.deepEqual(res[3].driftFields, ['severity']);
+
+    // 4-7: WR/IN + BLOCKER/CRITICAL drift
+    for (const idx of [4, 5, 6, 7]) {
+      assert.equal(res[idx].driftDetected, true);
+      assert.ok(res[idx].driftFields.includes('severity'));
+    }
+
+    // 8: custom dimension, quoted title & description
+    assert.equal(res[8].dimension, 'custom-sec');
+    assert.equal(res[8].title, 'Quoted Title');
+    assert.equal(res[8].description, 'Single Quoted Desc');
+
+    // 9-11: [blocker], [warning], [info]
+    assert.equal(res[9].severity, 'critical');
+    assert.equal(res[10].severity, 'warning');
+    assert.equal(res[11].severity, 'info');
+  });
+
+  test('checklist 4: codeAliasCompatible & meaningfulTokens every stopword, len 2 vs 3, and plan vs code', () => {
+    const stopwords = ['the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'missing', 'check'];
+    for (const sw of stopwords) {
+      const prev = [
+        makeFinding({
+          id: 'SW-1',
+          evidenceFile: 'src/sw.ts',
+          evidenceLine: undefined,
+          dimension: 'sec',
+          title: sw,
+          description: 'x',
+          recurrence: 1,
+        }),
+      ];
+      const curr = makeFinding({
+        id: '',
+        evidenceFile: 'src/sw.ts',
+        evidenceLine: undefined,
+        dimension: 'sec',
+        title: sw,
+        description: 'x',
+      });
+      assert.equal(trackFindingRecurrence(prev, [curr])[0].recurrence, 1, `Stopword "${sw}" must not match`);
+    }
+
+    // 2-char token 'ab' -> 1; 3-char token 'abc' -> 2; plan sourceKind -> 2
+    const p2 = [makeFinding({ id: 'L2', evidenceFile: 'src/l.ts', evidenceLine: undefined, dimension: 'sec', title: 'ab', description: 'x' })];
+    const c2 = makeFinding({ id: '', evidenceFile: 'src/l.ts', evidenceLine: undefined, dimension: 'sec', title: 'ab', description: 'x' });
+    assert.equal(trackFindingRecurrence(p2, [c2])[0].recurrence, 1);
+
+    const p3 = [makeFinding({ id: 'L3', evidenceFile: 'src/l.ts', evidenceLine: undefined, dimension: 'sec', title: 'abc', description: 'x' })];
+    const c3 = makeFinding({ id: '', evidenceFile: 'src/l.ts', evidenceLine: undefined, dimension: 'sec', title: 'abc', description: 'x' });
+    assert.equal(trackFindingRecurrence(p3, [c3])[0].recurrence, 2);
+
+    const pPlan = [makeFinding({ id: 'PL1', sourceKind: 'plan', plan: '05-01', requiredProperty: 'rp', dimension: 'plan-check', evidenceLine: 1 })];
+    const cPlan = makeFinding({ id: '', sourceKind: 'plan', plan: '05-01', requiredProperty: 'rp', dimension: 'plan-check', evidenceLine: 999 });
+    assert.equal(trackFindingRecurrence(pPlan, [cPlan])[0].recurrence, 2);
+  });
+
+  test('checklist 5: openFindingToNormalized via loadOpenFindingsWithHistory (CR/BL/WR/IN, drift, title fallback)', () => {
+    const phaseDir = path.join(tmpDir, '.planning', 'phases', '05-open');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(phaseDir, '05-REVIEW.pass-1.md'),
+      [
+        '---',
+        'status: issues_found',
+        '---',
+        '### CR-01: Critical bug',
+        'src/a.ts:10 desc1',
+        '',
+        '### BL-02: Blocker bug',
+        '',
+        '### WR-03: Drifted high',
+        '**Severity:** HIGH',
+        '',
+        '### IN-04: Info nit',
+        'No citation here',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(phaseDir, '05-REVIEW.md'),
+      ['---', 'status: issues_found', '---', '### IN-04: Info nit', 'No citation here', ''].join('\n'),
+      'utf8',
+    );
+
+    const loaded = loadOpenFindingsWithHistory(phaseDir);
+    assert.equal(loaded.ok, true);
+    const byId = new Map(loaded.findings.map((f) => [f.id, f]));
+    assert.equal(byId.get('CR-01').severity, 'critical');
+    assert.equal(byId.get('CR-01').evidenceFile, 'src/a.ts');
+    assert.equal(byId.get('CR-01').evidenceLine, 10);
+    assert.equal(byId.get('BL-02').severity, 'critical');
+    assert.equal(byId.get('BL-02').driftDetected, false);
+    assert.equal(byId.get('WR-03').severity, 'warning');
+    assert.equal(byId.get('WR-03').driftDetected, false);
+    assert.equal(byId.get('IN-04').severity, 'info');
+    assert.equal(byId.get('IN-04').evidenceFile, undefined);
+  });
+});
