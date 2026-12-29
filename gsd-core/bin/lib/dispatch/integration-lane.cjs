@@ -1,0 +1,224 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.INTEGRATION_CHECK_FILENAME = exports.INTEGRATION_CONTRACT_FILENAME = void 0;
+exports.extractActiveRequirementIds = extractActiveRequirementIds;
+exports.buildIntegrationContract = buildIntegrationContract;
+exports.extractFileLineCitations = extractFileLineCitations;
+exports.verifyFileLineCitations = verifyFileLineCitations;
+exports.runIntegrationCheckLane = runIntegrationCheckLane;
+const node_fs_1 = __importDefault(require("node:fs"));
+const node_path_1 = __importDefault(require("node:path"));
+const read_only_git_env_cjs_1 = require("../read-only-git-env.cjs");
+exports.INTEGRATION_CONTRACT_FILENAME = 'INTEGRATION-CONTRACT.json';
+exports.INTEGRATION_CHECK_FILENAME = 'INTEGRATION-CHECK.md';
+const REQ_ID_RE = /\b([A-Z]{2,12}-\d{2,4})\b/g;
+/**
+ * Deterministically extract all non-deferred requirement IDs from `REQUIREMENTS.md`.
+ * Stops/skips sections headed by Deferred / Future / Out of Scope / v2.1+.
+ */
+function extractActiveRequirementIds(requirementsMarkdown) {
+    const lines = requirementsMarkdown.split(/\r?\n/);
+    const ids = new Set();
+    let inDeferredSection = false;
+    for (const line of lines) {
+        const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+        if (headingMatch) {
+            const title = headingMatch[2].toLowerCase();
+            inDeferredSection =
+                /\bdeferred\b|\bfuture\b|\bout of scope\b|\bv2\.1\b|\bv3\.0\b/.test(title);
+            continue;
+        }
+        if (inDeferredSection)
+            continue;
+        if (/\(deferred\)|\[deferred\]/i.test(line))
+            continue;
+        // Only collect requirement bullets/table rows/headings defining an ID (e.g. `- [ ] **GATE-01**:` or `| GATE-01 |`)
+        if (!/^\s*(?:[-*]|\d+\.|\|)/.test(line))
+            continue;
+        REQ_ID_RE.lastIndex = 0;
+        let match;
+        while ((match = REQ_ID_RE.exec(line)) !== null) {
+            ids.add(match[1]);
+        }
+    }
+    return [...ids].sort((a, b) => a.localeCompare(b));
+}
+/**
+ * Build `.planning/INTEGRATION-CONTRACT.json` with a strict 1:1 mapping check
+ * against all non-deferred requirement IDs in `REQUIREMENTS.md`.
+ */
+function buildIntegrationContract(opts) {
+    const reqPath = opts.requirementsPath ?? node_path_1.default.join(opts.repoRoot, '.planning', 'REQUIREMENTS.md');
+    if (!node_fs_1.default.existsSync(reqPath)) {
+        return {
+            ok: false,
+            missingIds: [],
+            reason: `Missing REQUIREMENTS.md at ${reqPath}`,
+        };
+    }
+    const reqMd = node_fs_1.default.readFileSync(reqPath, 'utf8');
+    const requiredIds = extractActiveRequirementIds(reqMd);
+    if (requiredIds.length === 0) {
+        return {
+            ok: false,
+            missingIds: [],
+            reason: `No active requirement IDs found in ${reqPath}`,
+        };
+    }
+    const byId = new Map();
+    for (const entry of opts.entries) {
+        if (!entry.id || !entry.from || !entry.to || !entry.contract || !entry.evidence) {
+            return {
+                ok: false,
+                missingIds: [],
+                reason: `Incomplete integration contract entry for "${entry.id || '<unknown>'}"`,
+            };
+        }
+        byId.set(entry.id, entry);
+    }
+    const missingIds = requiredIds.filter((id) => !byId.has(id));
+    if (missingIds.length > 0) {
+        return {
+            ok: false,
+            missingIds,
+            reason: `Unmapped active requirement IDs in integration contract: ${missingIds.join(', ')}`,
+        };
+    }
+    const sortedEntries = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const doc = {
+        generatedAt: new Date().toISOString(),
+        requirementsPath: node_path_1.default.relative(opts.repoRoot, reqPath).replace(/\\/g, '/'),
+        entries: sortedEntries,
+    };
+    const outPath = opts.contractPath ?? node_path_1.default.join(opts.repoRoot, '.planning', exports.INTEGRATION_CONTRACT_FILENAME);
+    node_fs_1.default.mkdirSync(node_path_1.default.dirname(outPath), { recursive: true });
+    node_fs_1.default.writeFileSync(outPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+    return { ok: true, contractPath: outPath, document: doc };
+}
+/**
+ * Extract `file:line` citations from integration checker output.
+ */
+function extractFileLineCitations(text) {
+    const citations = [];
+    const seen = new Set();
+    const re = /(?:^|[\s(`"'\[])([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?=$|[\s)`"',;:\].])/gm;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+        const filePath = match[1].replace(/\\/g, '/');
+        const line = Number.parseInt(match[2], 10);
+        const key = `${filePath}:${line}`;
+        if (!seen.has(key)) {
+            seen.add(key);
+            citations.push({ raw: key, filePath, line });
+        }
+    }
+    return citations;
+}
+/**
+ * Verify every cited `file:line` exists inside `repoRoot` and `1 <= line <= fileLineCount`.
+ * Content relevance is spot-checked by Muse at the completion gate.
+ */
+function verifyFileLineCitations(repoRoot, citations) {
+    const rootResolved = node_path_1.default.resolve(repoRoot);
+    const verified = [];
+    const failures = [];
+    for (const c of citations) {
+        if (!Number.isInteger(c.line) || c.line < 1) {
+            failures.push(`${c.raw}: invalid line number ${c.line}`);
+            continue;
+        }
+        const candidate = node_path_1.default.resolve(rootResolved, c.filePath);
+        const rel = node_path_1.default.relative(rootResolved, candidate);
+        if (rel.startsWith('..') || node_path_1.default.isAbsolute(rel)) {
+            failures.push(`${c.raw}: path escapes repoRoot`);
+            continue;
+        }
+        if (!node_fs_1.default.existsSync(candidate) || !node_fs_1.default.statSync(candidate).isFile()) {
+            failures.push(`${c.raw}: file does not exist`);
+            continue;
+        }
+        const content = node_fs_1.default.readFileSync(candidate, 'utf8');
+        const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
+        if (c.line > lineCount) {
+            failures.push(`${c.raw}: line ${c.line} exceeds file line count (${lineCount})`);
+            continue;
+        }
+        verified.push(c);
+    }
+    return { ok: failures.length === 0, verified, failures };
+}
+async function runIntegrationCheckLane(opts) {
+    const agentPath = opts.agentPromptPath ?? node_path_1.default.join(opts.repoRoot, 'agents', 'gsd-integration-checker.md');
+    if (!node_fs_1.default.existsSync(agentPath)) {
+        throw new Error(`Missing integration checker agent prompt at ${agentPath}`);
+    }
+    const contractPath = opts.contractPath ?? node_path_1.default.join(opts.repoRoot, '.planning', exports.INTEGRATION_CONTRACT_FILENAME);
+    if (!node_fs_1.default.existsSync(contractPath)) {
+        throw new Error(`Missing integration contract at ${contractPath}; run buildIntegrationContract first`);
+    }
+    const agentPrompt = node_fs_1.default.readFileSync(agentPath, 'utf8');
+    const contractRaw = node_fs_1.default.readFileSync(contractPath, 'utf8');
+    const prompt = [
+        agentPrompt,
+        '',
+        '## Integration Contract (`.planning/INTEGRATION-CONTRACT.json`)',
+        'Verify each contract entry end-to-end and cite real `file:line` evidence for every claim.',
+        'End with `VERDICT: PASS` or `VERDICT: FAIL`.',
+        '',
+        '```json',
+        contractRaw,
+        '```',
+    ].join('\n');
+    const res = await opts.asyncSpawn('opencode', ['run', '--agent', 'plan', '--model', opts.model], {
+        cwd: opts.repoRoot,
+        env: (0, read_only_git_env_cjs_1.readOnlyGitEnv)(process.env),
+        input: prompt,
+        totalTimeoutMs: 300_000,
+    });
+    const stdout = res.stdout ?? '';
+    const citations = extractFileLineCitations(stdout);
+    const citationCheck = verifyFileLineCitations(opts.repoRoot, citations);
+    const hasPass = /(?:^|\n)\s*(?:VERDICT:\s*PASS|##\s*Result\s*\n\s*PASSED)\b/i.test(stdout);
+    const hasFail = /(?:^|\n)\s*(?:VERDICT:\s*FAIL|##\s*Result\s*\n\s*FAILED)\b/i.test(stdout);
+    const failures = [...citationCheck.failures];
+    if (res.status !== 0) {
+        failures.push(`Integration checker exited with code ${String(res.status)}`);
+    }
+    if (citations.length === 0) {
+        failures.push('Integration checker produced zero file:line citations');
+    }
+    if (!hasPass || hasFail) {
+        failures.push('Integration checker did not produce an explicit VERDICT: PASS without FAIL');
+    }
+    const verdict = failures.length === 0 ? 'PASS' : 'FAIL';
+    const outPath = opts.outputPath ?? node_path_1.default.join(opts.repoRoot, '.planning', exports.INTEGRATION_CHECK_FILENAME);
+    node_fs_1.default.mkdirSync(node_path_1.default.dirname(outPath), { recursive: true });
+    const report = [
+        '# Integration Check Report',
+        '',
+        `- **Verdict**: ${verdict}`,
+        `- **Model**: ${opts.model}`,
+        `- **Contract**: ${node_path_1.default.relative(opts.repoRoot, contractPath).replace(/\\/g, '/')}`,
+        `- **Verified \`file:line\` citations**: ${citationCheck.verified.length}`,
+        `- **Note**: Existence and line-range verified mechanically; content relevance spot-checked by Muse.`,
+        '',
+        ...(failures.length > 0
+            ? ['## Failures', ...failures.map((f) => `- ${f}`), '']
+            : []),
+        '## Checker Output',
+        '',
+        stdout.trim(),
+        '',
+    ].join('\n');
+    node_fs_1.default.writeFileSync(outPath, report, 'utf8');
+    return {
+        ok: verdict === 'PASS',
+        verdict,
+        outputPath: outPath,
+        verifiedCitations: citationCheck.verified,
+        failures,
+    };
+}

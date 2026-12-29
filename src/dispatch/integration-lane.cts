@@ -1,0 +1,290 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AsyncSpawnFn } from './lane.cjs';
+import { readOnlyGitEnv } from '../read-only-git-env.cjs';
+
+export const INTEGRATION_CONTRACT_FILENAME = 'INTEGRATION-CONTRACT.json';
+export const INTEGRATION_CHECK_FILENAME = 'INTEGRATION-CHECK.md';
+
+export interface IntegrationContractEntry {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly contract: string;
+  readonly evidence: string;
+}
+
+export interface IntegrationContractDocument {
+  readonly generatedAt: string;
+  readonly requirementsPath: string;
+  readonly entries: readonly IntegrationContractEntry[];
+}
+
+export interface FileLineCitation {
+  readonly raw: string;
+  readonly filePath: string;
+  readonly line: number;
+}
+
+export interface FileLineVerificationResult {
+  readonly ok: boolean;
+  readonly verified: readonly FileLineCitation[];
+  readonly failures: readonly string[];
+}
+
+const REQ_ID_RE = /\b([A-Z]{2,12}-\d{2,4})\b/g;
+
+/**
+ * Deterministically extract all non-deferred requirement IDs from `REQUIREMENTS.md`.
+ * Stops/skips sections headed by Deferred / Future / Out of Scope / v2.1+.
+ */
+export function extractActiveRequirementIds(requirementsMarkdown: string): readonly string[] {
+  const lines = requirementsMarkdown.split(/\r?\n/);
+  const ids = new Set<string>();
+  let inDeferredSection = false;
+
+  for (const line of lines) {
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      const title = headingMatch[2].toLowerCase();
+      inDeferredSection =
+        /\bdeferred\b|\bfuture\b|\bout of scope\b|\bv2\.1\b|\bv3\.0\b/.test(title);
+      continue;
+    }
+    if (inDeferredSection) continue;
+    if (/\(deferred\)|\[deferred\]/i.test(line)) continue;
+
+    // Only collect requirement bullets/table rows/headings defining an ID (e.g. `- [ ] **GATE-01**:` or `| GATE-01 |`)
+    if (!/^\s*(?:[-*]|\d+\.|\|)/.test(line)) continue;
+
+    REQ_ID_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = REQ_ID_RE.exec(line)) !== null) {
+      ids.add(match[1]);
+    }
+  }
+
+  return [...ids].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Build `.planning/INTEGRATION-CONTRACT.json` with a strict 1:1 mapping check
+ * against all non-deferred requirement IDs in `REQUIREMENTS.md`.
+ */
+export function buildIntegrationContract(opts: {
+  readonly repoRoot: string;
+  readonly requirementsPath?: string;
+  readonly contractPath?: string;
+  readonly entries: readonly IntegrationContractEntry[];
+}):
+  | { readonly ok: true; readonly contractPath: string; readonly document: IntegrationContractDocument }
+  | { readonly ok: false; readonly missingIds: readonly string[]; readonly reason: string } {
+  const reqPath = opts.requirementsPath ?? path.join(opts.repoRoot, '.planning', 'REQUIREMENTS.md');
+  if (!fs.existsSync(reqPath)) {
+    return {
+      ok: false,
+      missingIds: [],
+      reason: `Missing REQUIREMENTS.md at ${reqPath}`,
+    };
+  }
+
+  const reqMd = fs.readFileSync(reqPath, 'utf8');
+  const requiredIds = extractActiveRequirementIds(reqMd);
+  if (requiredIds.length === 0) {
+    return {
+      ok: false,
+      missingIds: [],
+      reason: `No active requirement IDs found in ${reqPath}`,
+    };
+  }
+
+  const byId = new Map<string, IntegrationContractEntry>();
+  for (const entry of opts.entries) {
+    if (!entry.id || !entry.from || !entry.to || !entry.contract || !entry.evidence) {
+      return {
+        ok: false,
+        missingIds: [],
+        reason: `Incomplete integration contract entry for "${entry.id || '<unknown>'}"`,
+      };
+    }
+    byId.set(entry.id, entry);
+  }
+
+  const missingIds = requiredIds.filter((id) => !byId.has(id));
+  if (missingIds.length > 0) {
+    return {
+      ok: false,
+      missingIds,
+      reason: `Unmapped active requirement IDs in integration contract: ${missingIds.join(', ')}`,
+    };
+  }
+
+  const sortedEntries = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const doc: IntegrationContractDocument = {
+    generatedAt: new Date().toISOString(),
+    requirementsPath: path.relative(opts.repoRoot, reqPath).replace(/\\/g, '/'),
+    entries: sortedEntries,
+  };
+
+  const outPath = opts.contractPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CONTRACT_FILENAME);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+
+  return { ok: true, contractPath: outPath, document: doc };
+}
+
+/**
+ * Extract `file:line` citations from integration checker output.
+ */
+export function extractFileLineCitations(text: string): readonly FileLineCitation[] {
+  const citations: FileLineCitation[] = [];
+  const seen = new Set<string>();
+  const re = /(?:^|[\s(`"'\[])([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?=$|[\s)`"',;:\].])/gm;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const filePath = match[1].replace(/\\/g, '/');
+    const line = Number.parseInt(match[2], 10);
+    const key = `${filePath}:${line}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      citations.push({ raw: key, filePath, line });
+    }
+  }
+  return citations;
+}
+
+/**
+ * Verify every cited `file:line` exists inside `repoRoot` and `1 <= line <= fileLineCount`.
+ * Content relevance is spot-checked by Muse at the completion gate.
+ */
+export function verifyFileLineCitations(
+  repoRoot: string,
+  citations: readonly FileLineCitation[],
+): FileLineVerificationResult {
+  const rootResolved = path.resolve(repoRoot);
+  const verified: FileLineCitation[] = [];
+  const failures: string[] = [];
+
+  for (const c of citations) {
+    if (!Number.isInteger(c.line) || c.line < 1) {
+      failures.push(`${c.raw}: invalid line number ${c.line}`);
+      continue;
+    }
+    const candidate = path.resolve(rootResolved, c.filePath);
+    const rel = path.relative(rootResolved, candidate);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      failures.push(`${c.raw}: path escapes repoRoot`);
+      continue;
+    }
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+      failures.push(`${c.raw}: file does not exist`);
+      continue;
+    }
+    const content = fs.readFileSync(candidate, 'utf8');
+    const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
+    if (c.line > lineCount) {
+      failures.push(`${c.raw}: line ${c.line} exceeds file line count (${lineCount})`);
+      continue;
+    }
+    verified.push(c);
+  }
+
+  return { ok: failures.length === 0, verified, failures };
+}
+
+export async function runIntegrationCheckLane(opts: {
+  readonly repoRoot: string;
+  readonly model: string;
+  readonly asyncSpawn: AsyncSpawnFn;
+  readonly agentPromptPath?: string;
+  readonly contractPath?: string;
+  readonly outputPath?: string;
+}): Promise<{
+  readonly ok: boolean;
+  readonly verdict: 'PASS' | 'FAIL';
+  readonly outputPath: string;
+  readonly verifiedCitations: readonly FileLineCitation[];
+  readonly failures: readonly string[];
+}> {
+  const agentPath =
+    opts.agentPromptPath ?? path.join(opts.repoRoot, 'agents', 'gsd-integration-checker.md');
+  if (!fs.existsSync(agentPath)) {
+    throw new Error(`Missing integration checker agent prompt at ${agentPath}`);
+  }
+  const contractPath =
+    opts.contractPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CONTRACT_FILENAME);
+  if (!fs.existsSync(contractPath)) {
+    throw new Error(`Missing integration contract at ${contractPath}; run buildIntegrationContract first`);
+  }
+
+  const agentPrompt = fs.readFileSync(agentPath, 'utf8');
+  const contractRaw = fs.readFileSync(contractPath, 'utf8');
+  const prompt = [
+    agentPrompt,
+    '',
+    '## Integration Contract (`.planning/INTEGRATION-CONTRACT.json`)',
+    'Verify each contract entry end-to-end and cite real `file:line` evidence for every claim.',
+    'End with `VERDICT: PASS` or `VERDICT: FAIL`.',
+    '',
+    '```json',
+    contractRaw,
+    '```',
+  ].join('\n');
+
+  const res = await opts.asyncSpawn('opencode', ['run', '--agent', 'plan', '--model', opts.model], {
+    cwd: opts.repoRoot,
+    env: readOnlyGitEnv(process.env),
+    input: prompt,
+    totalTimeoutMs: 300_000,
+  });
+
+  const stdout = res.stdout ?? '';
+  const citations = extractFileLineCitations(stdout);
+  const citationCheck = verifyFileLineCitations(opts.repoRoot, citations);
+
+  const hasPass = /(?:^|\n)\s*(?:VERDICT:\s*PASS|##\s*Result\s*\n\s*PASSED)\b/i.test(stdout);
+  const hasFail = /(?:^|\n)\s*(?:VERDICT:\s*FAIL|##\s*Result\s*\n\s*FAILED)\b/i.test(stdout);
+
+  const failures = [...citationCheck.failures];
+  if (res.status !== 0) {
+    failures.push(`Integration checker exited with code ${String(res.status)}`);
+  }
+  if (citations.length === 0) {
+    failures.push('Integration checker produced zero file:line citations');
+  }
+  if (!hasPass || hasFail) {
+    failures.push('Integration checker did not produce an explicit VERDICT: PASS without FAIL');
+  }
+
+  const verdict: 'PASS' | 'FAIL' = failures.length === 0 ? 'PASS' : 'FAIL';
+  const outPath = opts.outputPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CHECK_FILENAME);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+  const report = [
+    '# Integration Check Report',
+    '',
+    `- **Verdict**: ${verdict}`,
+    `- **Model**: ${opts.model}`,
+    `- **Contract**: ${path.relative(opts.repoRoot, contractPath).replace(/\\/g, '/')}`,
+    `- **Verified \`file:line\` citations**: ${citationCheck.verified.length}`,
+    `- **Note**: Existence and line-range verified mechanically; content relevance spot-checked by Muse.`,
+    '',
+    ...(failures.length > 0
+      ? ['## Failures', ...failures.map((f) => `- ${f}`), '']
+      : []),
+    '## Checker Output',
+    '',
+    stdout.trim(),
+    '',
+  ].join('\n');
+
+  fs.writeFileSync(outPath, report, 'utf8');
+
+  return {
+    ok: verdict === 'PASS',
+    verdict,
+    outputPath: outPath,
+    verifiedCitations: citationCheck.verified,
+    failures,
+  };
+}
