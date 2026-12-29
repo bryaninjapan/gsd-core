@@ -1361,3 +1361,400 @@ describe('dispatch-lane mutation hardening round 2 (semi-pure logic)', () => {
     );
   });
 });
+
+describe('dispatch-lane mutation hardening round 3 (controller, executeDispatchRole, watchdog)', () => {
+  let tmpDir;
+  let phaseDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    phaseDir = path.join(tmpDir, '.planning', 'phases', '05-lane3');
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 1;\n');
+    fs.writeFileSync(path.join(phaseDir, '05-01-PLAN.md'), '# Plan\n');
+    fs.writeFileSync(
+      path.join(tmpDir, '.planning', 'config.json'),
+      JSON.stringify({
+        workflow: {
+          dispatch_loop: {
+            enabled: true,
+            zero_warning: false,
+            max_rounds: 3,
+            max_fixer_files: 5,
+            max_total_retries: 2,
+            allow_empty_verify: true,
+            verify_commands: [],
+          },
+        },
+        review: {
+          timeouts: { opencode: 300_000 },
+          models: { opencode: 'nararouter/gpt-6-luna-free' },
+        },
+      }),
+    );
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('checklist 1: controller terminal states, config/snapshot mismatch escalation, force log, and disk DISPATCH-STATE.json', async () => {
+    const { createInitialLoopState, saveDispatchState } = require('../gsd-core/bin/lib/dispatch/loop.cjs');
+    const ndjsonPass = `${JSON.stringify({ sessionID: 'ses_ctrl_1' })}\n${JSON.stringify({
+      type: 'text',
+      part: { text: '## Result\nPASSED\n' },
+    })}\n`;
+
+    // 1) Normal run records opencodeSessions + verifySkipped onto disk DISPATCH-STATE.json
+    let spawnCount = 0;
+    const okRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      force: true,
+      forceReason: 'round3-force',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        spawnCount += 1;
+        return { status: 0, stdout: ndjsonPass, stderr: '', idleTimedOut: false };
+      },
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(spawnCount, 1);
+    const statePath = path.join(phaseDir, 'DISPATCH-STATE.json');
+    const disk1 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(disk1.state, 'CONVERGED');
+    assert.equal(disk1.verifySkipped, true);
+    assert.equal(disk1.forcedRuns.length, 1);
+    assert.equal(disk1.forcedRuns[0].reason, 'round3-force');
+    assert.equal(disk1.opencodeSessions.length, 1);
+    assert.equal(disk1.opencodeSessions[0].sessionId, 'ses_ctrl_1');
+
+    // 2) Re-running on CONVERGED terminal state does NOT re-enter loop or call asyncSpawn
+    let reentered = false;
+    const termRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        reentered = true;
+        return { status: 0, stdout: ndjsonPass, stderr: '', idleTimedOut: false };
+      },
+    });
+    assert.equal(termRes.ok, true);
+    assert.equal(reentered, false);
+    assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).stateSeq, disk1.stateSeq);
+
+    // 3) Config/mode mismatch (code-review vs persisted plan-check) escalates and persists to disk
+    const mismatchRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'code-review',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+    });
+    assert.equal(mismatchRes.ok, false);
+    assert.match(mismatchRes.error, /Config\/mode mismatch with persisted DISPATCH-STATE\.json/);
+    const disk2 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(disk2.state, 'ESCALATED');
+    assert.match(disk2.escalationReason, /Config\/mode mismatch/);
+
+    // 4) ESCALATED_PROCEEDED terminal state returns ok: true without spawning
+    const escPhase = path.join(tmpDir, '.planning', 'phases', '05-esc-proc');
+    fs.mkdirSync(escPhase, { recursive: true });
+    saveDispatchState(path.join(escPhase, 'DISPATCH-STATE.json'), {
+      ...createInitialLoopState('plan-check', { zeroWarning: false, maxRounds: 3, maxTotalRetries: 2 }),
+      state: 'ESCALATED_PROCEEDED',
+      configSnapshot: { verifyCommands: [], allowEmptyVerify: true, maxFixerFiles: 5 },
+    });
+    const procRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: escPhase,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => { throw new Error('must not spawn'); },
+    });
+    assert.equal(procRes.ok, true);
+    assert.equal(procRes.state.state, 'ESCALATED_PROCEEDED');
+
+    // 5) Pre-existing FAILED at REVISING with corrupt snapshot manifest -> ESCALATED fail-closed on disk
+    const failPhase = path.join(tmpDir, '.planning', 'phases', '05-fail-snap');
+    fs.mkdirSync(failPhase, { recursive: true });
+    const badSnapDir = path.join(tmpDir, '.planning', '.dispatch-snapshots', '05-fail-snap-plan-check');
+    fs.mkdirSync(badSnapDir, { recursive: true });
+    fs.writeFileSync(path.join(badSnapDir, 'manifest.json'), '{bad');
+    saveDispatchState(path.join(failPhase, 'DISPATCH-STATE.json'), {
+      ...createInitialLoopState('plan-check', { zeroWarning: false, maxRounds: 3, maxTotalRetries: 2 }),
+      state: 'FAILED',
+      failedStep: 'REVISING',
+      configSnapshot: { verifyCommands: [], allowEmptyVerify: true, maxFixerFiles: 5 },
+    });
+    const snapFailRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: failPhase,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+    });
+    assert.equal(snapFailRes.ok, false);
+    const snapDisk = JSON.parse(fs.readFileSync(path.join(failPhase, 'DISPATCH-STATE.json'), 'utf8'));
+    assert.equal(snapDisk.state, 'ESCALATED');
+    assert.equal(snapDisk.escalationReason, 'Snapshot restore failed before write-role retry (fail-closed)');
+
+    // 6) Unreadable REVIEWS.md (directory) -> ESCALATED with Failed to read REVIEWS.md conflict slot
+    const dirRevPhase = path.join(tmpDir, '.planning', 'phases', '05-dir-rev');
+    fs.mkdirSync(path.join(dirRevPhase, 'REVIEWS.md'), { recursive: true });
+    fs.writeFileSync(path.join(dirRevPhase, '05-01-PLAN.md'), '# Plan\n');
+    const dirRevRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: dirRevPhase,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => ({ status: 0, stdout: ndjsonPass, stderr: '', idleTimedOut: false }),
+    });
+    assert.equal(dirRevRes.ok, false);
+    const dirRevDisk = JSON.parse(fs.readFileSync(path.join(dirRevPhase, 'DISPATCH-STATE.json'), 'utf8'));
+    assert.equal(dirRevDisk.state, 'ESCALATED');
+    assert.match(dirRevDisk.escalationReason, /Failed to read REVIEWS\.md conflict slot:/);
+  });
+
+  test('checklist 2: executeDispatchRole success/fail/timeout/rollback & public API enforcement', async () => {
+    const cfg = readDispatchLoopConfig(tmpDir);
+    const stateFile = path.join(phaseDir, 'DISPATCH-STATE.json');
+
+    // 1) enabled=false without force -> unavailable; with force -> runs
+    const disabledOut = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'check',
+      config: { ...cfg, enabled: false },
+      openFindings: [],
+    });
+    assert.deepEqual(disabledOut, {
+      dispatchStatus: {
+        kind: 'dispatch_failed',
+        slug: 'opencode',
+        reason: 'unavailable',
+        detail: 'workflow.dispatch_loop.enabled is false (pass force: true to override)',
+      },
+      rawOutput: '',
+      touchedFiles: [],
+    });
+
+    // 2) readOnlyAgentSupported=false -> fail-closed
+    const noRo = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'code-review',
+      config: cfg,
+      openFindings: [],
+      readOnlyAgentSupported: false,
+    });
+    assert.equal(noRo.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(noRo.dispatchStatus.detail, /Read-only --agent plan is not confirmed/);
+
+    // 3) Isolation abort -> fail-closed
+    const isoAbort = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'check',
+      config: cfg,
+      openFindings: [],
+      readOnlyAgentSupported: true,
+      isolationOverride: () => ({ ok: false, mode: 'unknown', reason: 'iso-blocked' }),
+    });
+    assert.equal(isoAbort.dispatchStatus.detail, 'iso-blocked');
+
+    // 4) Non-zero exit & timeout & idle_timeout on code-fixer -> reverts src/app.ts
+    const warnFinding = {
+      id: 'WR-1',
+      sourceKind: 'code',
+      severity: 'warning',
+      preDowngradeSeverity: 'warning',
+      downgraded: false,
+      dimension: 'sec',
+      description: 'src/app.ts:1 warn',
+      evidenceFile: 'src/app.ts',
+      evidenceLine: 1,
+      recurrence: 1,
+      driftDetected: false,
+      driftFields: [],
+    };
+    for (const [spawnRes, expReason] of [
+      [{ status: 2, stdout: '', stderr: 'exit-2', idleTimedOut: false }, 'non_zero_exit'],
+      [{ status: null, stdout: '', stderr: '', errorCode: 'ETIMEDOUT', idleTimedOut: false }, 'timeout'],
+      [{ status: null, stdout: '', stderr: '', errorCode: 'ETIMEDOUT', idleTimedOut: true }, 'idle_timeout'],
+    ]) {
+      const failFix = await executeDispatchRole({
+        repoRoot: tmpDir,
+        phaseDir,
+        stateFilePath: stateFile,
+        role: 'code-fixer',
+        config: cfg,
+        openFindings: [warnFinding],
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 999;\n');
+          return spawnRes;
+        },
+      });
+      assert.equal(failFix.dispatchStatus.kind, 'dispatch_failed');
+      assert.equal(failFix.dispatchStatus.reason, expReason);
+      assert.deepEqual(failFix.touchedFiles, []);
+      assert.equal(fs.readFileSync(path.join(tmpDir, 'src', 'app.ts'), 'utf8').trim(), 'export const val = 1;');
+    }
+
+    // 5) Unauthorized public API export change on warning finding -> reverted & flagged; critical finding -> allowed
+    const unauthApi = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'code-fixer',
+      config: cfg,
+      openFindings: [warnFinding],
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 1;\nexport const leaked = 2;\n');
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: 'fixed' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(unauthApi.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(unauthApi.dispatchStatus.detail, /Unrequested public API export change in: src\/app\.ts/);
+    assert.match(unauthApi.guardViolation, /Public API modified: src\/app\.ts/);
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'src', 'app.ts'), 'utf8').trim(), 'export const val = 1;');
+
+    const critFinding = { ...warnFinding, id: 'CR-1', severity: 'critical', preDowngradeSeverity: 'critical' };
+    const authApi = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'code-fixer',
+      config: cfg,
+      openFindings: [critFinding],
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 1;\nexport const allowedNew = 2;\n');
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: 'fixed' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(authApi.dispatchStatus.kind, 'ok');
+    assert.deepEqual(authApi.touchedFiles, ['src/app.ts']);
+  });
+
+  test('checklist 3: createAsyncWatchdogSpawn fake-timer idle/total/activity/error/grace branches', async (t) => {
+    const { EventEmitter } = require('node:events');
+    const childProcess = require('node:child_process');
+
+    const spawnMockChild = (onKill) => {
+      const ee = new EventEmitter();
+      ee.pid = 0;
+      ee.stdout = new EventEmitter();
+      ee.stderr = new EventEmitter();
+      ee.stdin = { write: () => {}, end: () => {} };
+      ee.kill = () => {
+        if (onKill) onKill(ee);
+      };
+      return ee;
+    };
+
+    try {
+      t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] });
+
+      // A) Normal exit before timeout -> no kill, no errorCode
+      let currentChild = spawnMockChild();
+      t.mock.method(childProcess, 'spawn', () => currentChild);
+      const wd = createAsyncWatchdogSpawn({ idleTimeoutMs: 60, pollIntervalMs: 20, totalTimeoutMs: 120 });
+
+      const pA = wd('fake', [], { cwd: tmpDir, input: 'hi' });
+      currentChild.stdout.emit('data', Buffer.from('out'));
+      currentChild.stderr.emit('data', Buffer.from('err'));
+      currentChild.emit('close', 0);
+      const resA = await pA;
+      assert.deepEqual(resA, { status: 0, stdout: 'out', stderr: 'err', idleTimedOut: false });
+      assert.equal('errorCode' in resA, false);
+
+      // B) Activity resets idle clock (40ms + data + 40ms -> alive; +60ms idle -> idleTimedOut)
+      let killedB = false;
+      currentChild = spawnMockChild((ee) => {
+        killedB = true;
+        ee.emit('close', null);
+      });
+      const pB = wd('fake', [], { cwd: tmpDir });
+      t.mock.timers.tick(40);
+      assert.equal(killedB, false);
+      currentChild.stdout.emit('data', 'keepalive');
+      t.mock.timers.tick(40);
+      assert.equal(killedB, false);
+      t.mock.timers.tick(60);
+      const resB = await pB;
+      assert.equal(killedB, true);
+      assert.equal(resB.idleTimedOut, true);
+      assert.equal(resB.errorCode, 'ETIMEDOUT');
+
+      // C) Total timeout fires even when stdout keeps arriving
+      let killedC = false;
+      currentChild = spawnMockChild((ee) => {
+        killedC = true;
+        ee.emit('close', null);
+      });
+      const pC = wd('fake', [], { cwd: tmpDir });
+      t.mock.timers.tick(40);
+      currentChild.stdout.emit('data', 'a');
+      t.mock.timers.tick(40);
+      currentChild.stderr.emit('data', 'b');
+      t.mock.timers.tick(40);
+      const resC = await pC;
+      assert.equal(killedC, true);
+      assert.equal(resC.idleTimedOut, false);
+      assert.equal(resC.errorCode, 'ETIMEDOUT');
+
+      // D) Child error with & without code
+      currentChild = spawnMockChild();
+      const pD1 = wd('fake', [], { cwd: tmpDir });
+      currentChild.emit('error', Object.assign(new Error('missing'), { code: 'ENOENT' }));
+      assert.deepEqual(await pD1, { status: null, stdout: '', stderr: '', idleTimedOut: false, errorCode: 'ENOENT' });
+
+      currentChild = spawnMockChild();
+      const pD2 = wd('fake', [], { cwd: tmpDir });
+      currentChild.emit('error', new Error('generic'));
+      assert.deepEqual(await pD2, { status: null, stdout: '', stderr: '', idleTimedOut: false, errorCode: 'SPAWN_ERROR' });
+
+      // E) Grace timer settles when child ignores kill and never emits close
+      currentChild = spawnMockChild();
+      const pE = wd('fake', [], { cwd: tmpDir });
+      t.mock.timers.tick(60);
+      t.mock.timers.tick(2_000);
+      const resE = await pE;
+      assert.equal(resE.status, null);
+      assert.equal(resE.idleTimedOut, true);
+      assert.equal(resE.errorCode, 'ETIMEDOUT');
+    } finally {
+      t.mock.restoreAll();
+    }
+  });
+});
