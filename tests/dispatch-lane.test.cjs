@@ -12,6 +12,7 @@ const {
   createAsyncWatchdogSpawn,
   executeDispatchRole,
   readDispatchLoopConfig,
+  strictReadDispatchLoopConfig,
   runDispatchLoopController,
 } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
 
@@ -668,5 +669,364 @@ describe('dispatch-lane (LANE-01, LANE-02, LANE-03)', () => {
     assert.equal(skipRes.ok, true);
     assert.equal(skipRes.verifySkipped, true);
     fs.writeFileSync(cfgPath, JSON.stringify(origCfg));
+  });
+});
+
+describe('dispatch-lane mutation hardening round 1 (pure logic)', () => {
+  let tmpDir;
+  let phaseDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    phaseDir = path.join(tmpDir, '.planning', 'phases', '05-lane');
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const val = 1;\n');
+    fs.writeFileSync(path.join(phaseDir, '05-01-PLAN.md'), '# Plan\n');
+    fs.writeFileSync(path.join(phaseDir, '05-01-SUMMARY.md'), '# Summary\n');
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('checklist 1: strictReadDispatchLoopConfig table-driven schema, boundaries, and defaults', (t) => {
+    const cfgPath = path.join(tmpDir, '.planning', 'config.json');
+
+    // Minimal valid config with review.timeouts.opencode & review.models.opencode -> workflow.dispatch_loop defaults
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } } }),
+    );
+    const defRes = strictReadDispatchLoopConfig(tmpDir);
+    assert.equal(defRes.ok, true);
+    assert.deepEqual(defRes.config, {
+      enabled: false,
+      zeroWarning: false,
+      maxRounds: 3,
+      maxFixerFiles: 5,
+      maxTotalRetries: 2,
+      verifyCommands: [],
+      verifyTimeoutMs: 120_000,
+      allowEmptyVerify: false,
+      idleTimeoutMs: 90_000,
+      totalTimeoutMs: 300_000,
+      model: 'nararouter/gpt-6-luna-free',
+    });
+
+    // model trimmed; verify_commands trimmed/filtered
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        workflow: { dispatch_loop: { enabled: true, verify_commands: ['  npm test  ', '  ', ''] } },
+        review: { timeouts: { opencode: 300_000 }, models: { opencode: '  nararouter/gpt-6  ' } },
+      }),
+    );
+    const trimmedRes = strictReadDispatchLoopConfig(tmpDir);
+    assert.equal(trimmedRes.ok, true);
+    assert.deepEqual(trimmedRes.config.verifyCommands, ['npm test']);
+    assert.equal(trimmedRes.config.model, 'nararouter/gpt-6');
+    assert.equal(trimmedRes.config.totalTimeoutMs, 300_000);
+
+    // Invalid config objects/types/keys
+    const badConfigs = [
+      [{ review: 'bad' }, /Invalid config review: expected object/],
+      [{ review: [] }, /Invalid config review: expected object/],
+      [{ review: { unknown_key: 1 } }, /Unknown config key review\.unknown_key/],
+      [{ workflow: { dispatch_loop: 'bad' } }, /Invalid config workflow\.dispatch_loop: expected object/],
+      [{ workflow: { dispatch_loop: [] } }, /Invalid config workflow\.dispatch_loop: expected object/],
+      [{ workflow: { dispatch_loop: { bogus: 1 } } }, /Unknown config key workflow\.dispatch_loop\.bogus/],
+      [{ workflow: { dispatch_loop: { enabled: 'yes' } } }, /Invalid config workflow\.dispatch_loop\.enabled: expected boolean/],
+      [{ workflow: { dispatch_loop: { zero_warning: 1 } } }, /Invalid config workflow\.dispatch_loop\.zero_warning: expected boolean/],
+      [{ workflow: { dispatch_loop: { allow_empty_verify: 'no' } } }, /Invalid config workflow\.dispatch_loop\.allow_empty_verify: expected boolean/],
+      [{ workflow: { dispatch_loop: { verify_commands: 'npm test' } } }, /verify_commands: expected string\[\]/],
+      [{ workflow: { dispatch_loop: { verify_commands: [123] } } }, /verify_commands: all entries must be strings/],
+      [{ review: { timeouts: { opencode: 99 } } }, /Invalid config review\.timeouts\.opencode/],
+      [{ review: { timeouts: { opencode: 600_001 } } }, /Invalid config review\.timeouts\.opencode/],
+      [{ review: { timeouts: { opencode: '1000' } } }, /Invalid config review\.timeouts\.opencode/],
+      [{ review: { timeouts: { opencode: 300_000 }, models: { opencode: 123 } } }, /Invalid config review\.models\.opencode/],
+      [{ review: { timeouts: { opencode: 300_000 }, models: { opencode: '   ' } } }, /Invalid config review\.models\.opencode/],
+    ];
+    for (const [obj, pattern] of badConfigs) {
+      fs.writeFileSync(cfgPath, JSON.stringify(obj));
+      const r = strictReadDispatchLoopConfig(tmpDir);
+      assert.equal(r.ok, false, `Expected fail for ${JSON.stringify(obj)}`);
+      assert.match(r.error, pattern);
+      assert.throws(() => readDispatchLoopConfig(tmpDir), pattern);
+    }
+
+    // Mock configLoader.loadConfig to test raw-level null/non-object fallbacks without global defaults
+    const configLoader = require('../gsd-core/bin/lib/config-loader.cjs');
+    let mockedRaw = {};
+    t.mock.method(configLoader, 'loadConfig', () => mockedRaw);
+    fs.writeFileSync(cfgPath, JSON.stringify({}));
+
+    mockedRaw = { workflow: null, review: { timeouts: null, models: null } };
+    const nullFallback = strictReadDispatchLoopConfig(tmpDir);
+    assert.equal(nullFallback.ok, true);
+    assert.equal(nullFallback.config.totalTimeoutMs, 300_000);
+    assert.equal('model' in nullFallback.config, false);
+
+    for (const [rawObj, pat] of [
+      [{ review: { timeouts: 'bad' } }, /Invalid config review\.timeouts: expected object/],
+      [{ review: { timeouts: [] } }, /Invalid config review\.timeouts: expected object/],
+      [{ review: { models: 'bad' } }, /Invalid config review\.models: expected object/],
+      [{ review: { models: [] } }, /Invalid config review\.models: expected object/],
+    ]) {
+      mockedRaw = rawObj;
+      const r = strictReadDispatchLoopConfig(tmpDir);
+      assert.equal(r.ok, false);
+      assert.match(r.error, pat);
+    }
+    mockedRaw = { review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } } };
+    t.mock.restoreAll();
+
+    // Numeric boundary matrix: min-1 (fail), min (ok), max (ok), max+1 (fail), float (fail), string (fail)
+    const numRanges = [
+      ['max_rounds', 1, 10],
+      ['max_fixer_files', 1, 100],
+      ['max_total_retries', 0, 10],
+      ['verify_timeout_ms', 100, 600_000],
+      ['idle_timeout_ms', 50, 600_000],
+    ];
+    for (const [key, min, max] of numRanges) {
+      for (const badVal of [min - 1, max + 1, min + 0.5, String(min)]) {
+        fs.writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            workflow: { dispatch_loop: { [key]: badVal } },
+            review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } },
+          }),
+        );
+        const r = strictReadDispatchLoopConfig(tmpDir);
+        assert.equal(r.ok, false, `Expected fail for ${key}=${String(badVal)}`);
+        assert.match(r.error, new RegExp(`workflow\\.dispatch_loop\\.${key}: expected integer >= ${min} and <= ${max}`));
+      }
+      for (const okVal of [min, max]) {
+        fs.writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            workflow: { dispatch_loop: { [key]: okVal } },
+            review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } },
+          }),
+        );
+        const r = strictReadDispatchLoopConfig(tmpDir);
+        assert.equal(r.ok, true, `Expected ok for ${key}=${okVal}`);
+      }
+    }
+
+    // review.timeouts.opencode exact bounds 100 and 600000
+    for (const okTo of [100, 600_000]) {
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({ review: { timeouts: { opencode: okTo }, models: { opencode: 'nararouter/gpt-6-luna-free' } } }),
+      );
+      const r = strictReadDispatchLoopConfig(tmpDir);
+      assert.equal(r.ok, true);
+      assert.equal(r.config.totalTimeoutMs, okTo);
+    }
+  });
+
+  test('checklist 2: assembleRolePrompt covers roles, zeroWarning, findings formatting, allowedPaths, and extraInstructions', () => {
+    const findings = [
+      {
+        id: 'CR-1',
+        sourceKind: 'code',
+        severity: 'critical',
+        preDowngradeSeverity: 'critical',
+        downgraded: false,
+        dimension: 'sec',
+        description: 'bug1',
+        evidenceFile: 'src/app.ts',
+        evidenceLine: 42,
+        recurrence: 1,
+        driftDetected: false,
+        driftFields: [],
+      },
+      {
+        id: 'WR-1',
+        sourceKind: 'code',
+        severity: 'warning',
+        preDowngradeSeverity: 'warning',
+        downgraded: false,
+        dimension: 'sec',
+        description: 'bug2',
+        evidenceFile: 'src/other.ts',
+        recurrence: 1,
+        driftDetected: false,
+        driftFields: [],
+      },
+      {
+        id: 'IN-1',
+        sourceKind: 'plan',
+        severity: 'info',
+        preDowngradeSeverity: 'info',
+        downgraded: false,
+        dimension: 'plan-check',
+        description: 'nit3',
+        recurrence: 1,
+        driftDetected: false,
+        driftFields: [],
+      },
+    ];
+
+    // 1) check + zeroWarning: true + empty allowedPaths -> check contract, plan files in scope, NO zero-warning rule
+    const checkPrompt = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'check',
+      zeroWarning: true,
+      openFindings: [],
+      allowedPaths: [],
+    });
+    assert.ok(checkPrompt.includes('# Dispatch Role: check'));
+    assert.ok(checkPrompt.includes('Files in scope: .planning/phases/05-lane/05-01-PLAN.md'));
+    assert.ok(checkPrompt.includes('Allowed paths: NONE (read-only role)'));
+    assert.ok(checkPrompt.includes('## Required Output Format\nEmit either structured `## Issues`'));
+    assert.equal(checkPrompt.includes('## Open Findings'), false);
+    assert.equal(checkPrompt.includes('## Strict Zero-Warning Rule'), false);
+    assert.equal(checkPrompt.includes('## Additional Instructions'), false);
+
+    // 2) code-review with findings -> evidenceFile in scope, finding lines with line/default-1/no-file, code-review contract
+    const crWithFindings = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'code-review',
+      zeroWarning: true,
+      openFindings: findings,
+      extraInstructions: 'Check edge cases',
+    });
+    assert.ok(crWithFindings.includes('Files in scope: src/app.ts, src/other.ts'));
+    assert.ok(crWithFindings.includes('Emit either `### CR|BL|WR|IN-NN: <title>`'));
+    assert.ok(crWithFindings.includes('- [critical] CR-1: bug1 (src/app.ts:42)'));
+    assert.ok(crWithFindings.includes('- [warning] WR-1: bug2 (src/other.ts:1)'));
+    assert.ok(crWithFindings.includes('- [info] IN-1: nit3\n'));
+    assert.ok(crWithFindings.includes('## Additional Instructions\nCheck edge cases'));
+    assert.equal(crWithFindings.includes('## Strict Zero-Warning Rule'), false);
+
+    // 3) code-review with empty openFindings -> git ls-files fallback
+    const crGitFallback = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'code-review',
+      zeroWarning: false,
+      openFindings: [],
+    });
+    assert.ok(crGitFallback.includes('Files in scope:'));
+    assert.ok(crGitFallback.includes('src/app.ts'));
+
+    // 4) revise & code-fixer with zeroWarning: true vs false + allowedPaths
+    const revZero = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'revise',
+      zeroWarning: true,
+      openFindings: findings,
+      allowedPaths: ['.planning/phases/05-lane/05-01-PLAN.md'],
+    });
+    assert.ok(revZero.includes('Allowed paths: .planning/phases/05-lane/05-01-PLAN.md'));
+    assert.ok(revZero.includes('## Strict Zero-Warning Rule'));
+    assert.equal(revZero.includes('## Required Output Format'), false);
+
+    const fixerNoZero = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'code-fixer',
+      zeroWarning: false,
+      openFindings: findings,
+      allowedPaths: ['src/app.ts'],
+    });
+    assert.ok(fixerNoZero.includes('Allowed paths: src/app.ts'));
+    assert.equal(fixerNoZero.includes('## Strict Zero-Warning Rule'), false);
+    assert.equal(fixerNoZero.includes('## Required Output Format'), false);
+
+    const fixerZero = assembleRolePrompt({
+      repoRoot: tmpDir,
+      phaseDir,
+      role: 'code-fixer',
+      zeroWarning: true,
+      openFindings: findings,
+      allowedPaths: ['src/app.ts'],
+    });
+    assert.ok(fixerZero.includes('## Strict Zero-Warning Rule'));
+  });
+
+  test('checklist 3: extractOpenCodeSessionId & collectExtraProtectedPaths via executeDispatchRole', async () => {
+    const cfgPath = path.join(tmpDir, '.planning', 'config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        workflow: { dispatch_loop: { enabled: true, verify_commands: ['node -e "process.exit(0)"'] } },
+        review: { timeouts: { opencode: 300_000 }, models: { opencode: 'nararouter/gpt-6-luna-free' } },
+      }),
+    );
+    const cfg = readDispatchLoopConfig(tmpDir);
+    const stateFile = path.join(phaseDir, 'DISPATCH-STATE.json');
+
+    // sessionID vs session_id vs blank/non-string/invalid JSON
+    const sessionCases = [
+      ['{"sessionID":"  ses_camel  "}\n{"type":"text","part":{"text":"## Result\\nPASSED"}}\n', 'ses_camel'],
+      ['{"session_id":"  ses_snake  "}\n{"type":"text","part":{"text":"## Result\\nPASSED"}}\n', 'ses_snake'],
+      ['not-json\n{"sessionID":"   "}\n{"session_id":123}\n{"type":"text","part":{"text":"## Result\\nPASSED"}}\n', undefined],
+    ];
+    for (const [stdout, expectedSid] of sessionCases) {
+      const out = await executeDispatchRole({
+        repoRoot: tmpDir,
+        phaseDir,
+        stateFilePath: stateFile,
+        role: 'check',
+        config: cfg,
+        openFindings: [],
+        readOnlyAgentSupported: true,
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => ({ status: 0, stdout, stderr: '', idleTimedOut: false }),
+      });
+      assert.equal(out.sessionId, expectedSid);
+    }
+
+    // collectExtraProtectedPaths: role 'revise' protects SUMMARY.md (even if in expectedDirtyFiles? no, extraProtectedPaths restores it!)
+    // while 'code-fixer' protects both PLAN.md and SUMMARY.md!
+    const fixerProtectsPlan = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: stateFile,
+      role: 'code-fixer',
+      config: cfg,
+      openFindings: [],
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        fs.writeFileSync(path.join(phaseDir, '05-01-PLAN.md'), '# Tampered Plan\n');
+        return { status: 0, stdout: 'fixed\n', stderr: '', idleTimedOut: false };
+      },
+    });
+    assert.equal(fixerProtectsPlan.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(fixerProtectsPlan.guardViolation, /Protected planning files modified/);
+    assert.equal(fs.readFileSync(path.join(phaseDir, '05-01-PLAN.md'), 'utf8').trim(), '# Plan');
+
+    // role 'revise' protects SUMMARY.md and tolerates external stateFilePath/phaseDir (startsWith('..'))
+    const os = require('node:os');
+    const extState = path.join(os.tmpdir(), `ext-state-${Date.now()}.json`);
+    const reviseProtectsSummary = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: extState,
+      role: 'revise',
+      config: cfg,
+      openFindings: [],
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        fs.writeFileSync(path.join(phaseDir, '05-01-SUMMARY.md'), '# Tampered Summary\n');
+        return { status: 0, stdout: 'revised\n', stderr: '', idleTimedOut: false };
+      },
+    });
+    assert.equal(reviseProtectsSummary.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(reviseProtectsSummary.guardViolation, /Protected planning files modified/);
+    assert.equal(fs.readFileSync(path.join(phaseDir, '05-01-SUMMARY.md'), 'utf8').trim(), '# Summary');
   });
 });
