@@ -588,3 +588,217 @@ describe('dispatch-verify mutation hardening round 1 (table-driven)', () => {
     }
   });
 });
+
+describe('dispatch-verify mutation hardening round 2 (exact assertions)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempGitProject();
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'init\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const keep = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, 'src', 'mod.cjs'), 'const a = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.planning/\n');
+    execGit(['rm', '-r', '--cached', '--ignore-unmatch', '.planning'], { cwd: tmpDir });
+    assert.equal(execGit(['add', '-A'], { cwd: tmpDir }).exitCode, 0);
+    assert.equal(execGit(['commit', '-m', 'init'], { cwd: tmpDir }).exitCode, 0);
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('runVerifyCommands & runVerifyCommandsAsync exact fields, 2000-char boundary, stdout fallback, and missing cwd', async () => {
+    // Exactly 2000 chars -> NOT truncated; 2001 chars -> truncated to 2019 chars
+    const exact2000 = runVerifyCommands(tmpDir, ['  node -e "process.stdout.write(\'x\'.repeat(2000))"  ']);
+    assert.equal(exact2000.passed, true);
+    assert.equal(exact2000.skipped, false);
+    assert.equal(exact2000.results[0].command, 'node -e "process.stdout.write(\'x\'.repeat(2000))"');
+    assert.equal(exact2000.results[0].exitCode, 0);
+    assert.equal(exact2000.results[0].timedOut, false);
+    assert.equal(exact2000.results[0].stdout.length, 2000);
+    assert.equal(exact2000.results[0].stderr, '');
+
+    const over2000 = runVerifyCommands(tmpDir, ['node -e "process.stdout.write(\'y\'.repeat(2001)); process.exit(4)"']);
+    assert.equal(over2000.passed, false);
+    assert.equal(over2000.results[0].stdout.length, 2019);
+    assert.match(over2000.results[0].stdout, /\.\.\.\[truncated\]\.\.\./);
+    assert.equal(over2000.findings[0].sourceKind, 'code');
+    assert.equal(over2000.findings[0].severity, 'critical');
+    assert.equal(over2000.findings[0].preDowngradeSeverity, 'critical');
+    assert.equal(over2000.findings[0].downgraded, false);
+    assert.equal(over2000.findings[0].dimension, 'verify-runner');
+    assert.equal(over2000.findings[0].recurrence, 1);
+    assert.equal(over2000.findings[0].disposition, 'open');
+    assert.equal(over2000.findings[0].driftDetected, false);
+    assert.deepEqual(over2000.findings[0].driftFields, []);
+    assert.match(over2000.findings[0].description, /\[truncated\]/);
+
+    // Async stdout fallback on non-zero exit + multi-command pass/fail + missing cwd error event
+    const asyncMulti = await runVerifyCommandsAsync(tmpDir, [
+      'node -e "process.exit(0)"',
+      'node -e "process.stdout.write(\'out-only\'); process.exit(5)"',
+    ]);
+    assert.equal(asyncMulti.passed, false);
+    assert.equal(asyncMulti.skipped, false);
+    assert.equal(asyncMulti.results.length, 2);
+    assert.equal(asyncMulti.results[0].passed, true);
+    assert.equal(asyncMulti.results[1].passed, false);
+    assert.equal(asyncMulti.findings.length, 1);
+    assert.match(asyncMulti.findings[0].description, /Command "node -e "process\.stdout\.write\('out-only'\); process\.exit\(5\)"" failed \(exit-5\): out-only/);
+
+    const missingCwd = await runVerifyCommandsAsync(path.join(tmpDir, 'no-such-dir'), ['node -v']);
+    assert.equal(missingCwd.passed, false);
+    assert.equal(missingCwd.results[0].passed, false);
+    assert.equal(missingCwd.results[0].timedOut, false);
+  });
+
+  test('auditAndRestoreProtectedSnapshots handles invalid relPath, deleted file recreation, and external snapshotDir', () => {
+    const invalidAudit = auditAndRestoreProtectedSnapshots(tmpDir, [
+      { relPath: '../bad.txt', existed: false, hash: null, content: null },
+    ]);
+    assert.deepEqual(invalidAudit, { violated: true, modifiedPaths: ['../bad.txt'] });
+
+    // Deleted existing protected file is recreated
+    const stateFile = path.join(tmpDir, '.planning', 'STATE.md');
+    fs.writeFileSync(stateFile, 'keep-me');
+    const snaps = captureProtectedSnapshots(tmpDir, ['.planning/STATE.md']);
+    fs.unlinkSync(stateFile);
+    const recAudit = auditAndRestoreProtectedSnapshots(tmpDir, snaps);
+    assert.deepEqual(recAudit, { violated: true, modifiedPaths: ['.planning/STATE.md'] });
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), 'keep-me');
+
+    // External snapshotDir outside repoRoot succeeds without .gitignore; no-commit repo fails HEAD check
+    const extSnap = createTempProject();
+    const emptyGit = createTempProject();
+    assert.equal(execGit(['init'], { cwd: emptyGit }).exitCode, 0);
+    try {
+      const extGuard = prepareWriteRoleGuard(tmpDir, {
+        allowedPaths: ['./src/app.ts'],
+        snapshotDir: extSnap,
+      });
+      assert.equal(extGuard.ok, true);
+      assert.equal(extGuard.guard.maxFixerFiles, 5);
+      assert.deepEqual(extGuard.guard.allowedPaths, ['src/app.ts']);
+      assert.equal(fs.existsSync(path.join(extSnap, 'manifest.json')), true);
+
+      const noCommit = prepareWriteRoleGuard(emptyGit, { allowAnyPath: true });
+      assert.equal(noCommit.ok, false);
+      assert.match(noCommit.error, /git rev-parse HEAD failed/);
+    } finally {
+      cleanup(extSnap);
+      cleanup(emptyGit);
+    }
+  });
+
+  test('auditWriteRoleRound passing round, protected planning violation, baseline modification, git mv, and revertWriteRoleGuard failure', () => {
+    fs.writeFileSync(path.join(tmpDir, '.planning', 'STATE.md'), 'state-v1');
+    fs.writeFileSync(path.join(tmpDir, 'base-dirty.txt'), 'base-v1');
+
+    const guardRes = prepareWriteRoleGuard(tmpDir, {
+      allowedPaths: ['src/app.ts'],
+      expectedDirtyFiles: ['./base-dirty.txt'],
+    });
+    assert.equal(guardRes.ok, true);
+    assert.equal('snapshotDir' in guardRes.guard, false);
+
+    // 1) Clean allowed edit with untouched baseline dirty file -> ok: true, reverted: false
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const keep = 2;\n');
+    const cleanAudit = auditWriteRoleRound(guardRes.guard);
+    assert.equal(cleanAudit.ok, true);
+    assert.equal(cleanAudit.reverted, false);
+    assert.deepEqual(cleanAudit.violations, []);
+    assert.ok(cleanAudit.touchedFiles.includes('src/app.ts'));
+
+    // 2) Modify protected .planning/STATE.md + modify baseline dirty file -> violations & both restored
+    fs.writeFileSync(path.join(tmpDir, '.planning', 'STATE.md'), 'hacked');
+    fs.writeFileSync(path.join(tmpDir, 'base-dirty.txt'), 'base-hacked');
+    const violAudit = auditWriteRoleRound(guardRes.guard);
+    assert.equal(violAudit.ok, false);
+    assert.equal(violAudit.reverted, true);
+    assert.ok(violAudit.violations.some((v) => v.includes('Protected planning files modified: .planning/STATE.md')));
+    assert.ok(violAudit.violations.some((v) => v.includes('Unauthorized files modified outside allowedPaths')));
+    assert.equal(fs.readFileSync(path.join(tmpDir, '.planning', 'STATE.md'), 'utf8'), 'state-v1');
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'base-dirty.txt'), 'utf8'), 'base-v1');
+
+    // 3) git mv (porcelain R entry) parses cleanly in auditWriteRoleRound
+    fs.unlinkSync(path.join(tmpDir, 'base-dirty.txt'));
+    const mvGuard = prepareWriteRoleGuard(tmpDir, { allowedPaths: ['src/renamed.ts', 'src/app.ts'], maxFixerFiles: 2 });
+    assert.equal(mvGuard.ok, true);
+    assert.equal(execGit(['mv', 'src/app.ts', 'src/renamed.ts'], { cwd: tmpDir }).exitCode, 0);
+    const mvAudit = auditWriteRoleRound(mvGuard.guard);
+    assert.equal(mvAudit.ok, true);
+    assert.ok(mvAudit.touchedFiles.includes('src/renamed.ts'));
+
+    // 4) revertWriteRoleGuard on non-git repo returns false
+    const nonGit = createTempProject();
+    try {
+      assert.equal(revertWriteRoleGuard({ ...mvGuard.guard, repoRoot: nonGit }), false);
+    } finally {
+      cleanup(nonGit);
+    }
+  });
+
+  test('detectPublicApiChanges covers module.exports, export removal, escaping untracked, and bad gitBefore', () => {
+    const headBefore = execGit(['rev-parse', 'HEAD'], { cwd: tmpDir }).stdout.trim();
+
+    // module.exports = added to .cjs -> violated
+    fs.writeFileSync(path.join(tmpDir, 'src', 'mod.cjs'), 'const a = 1;\nmodule.exports = { a };\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/mod.cjs'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/mod.cjs'],
+    });
+
+    // Removing an export from .ts -> violated
+    fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'const keep = 1;\n');
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['src/app.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/app.ts'],
+    });
+
+    // Escaping untracked path + bad gitBefore hash
+    assert.deepEqual(detectPublicApiChanges(tmpDir, headBefore, ['../escape.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['../escape.ts'],
+    });
+    assert.deepEqual(detectPublicApiChanges(tmpDir, '0000000000000000000000000000000000000000', ['src/app.ts'], []), {
+      violated: true,
+      unauthorizedApiFiles: ['src/app.ts'],
+    });
+  });
+
+  test('restoreFromSnapshotDir handles bad JSON, deleted file recreation, and non-existent no-op', () => {
+    const snapDir = createTempProject();
+    try {
+      const manifestPath = path.join(snapDir, 'manifest.json');
+      fs.writeFileSync(manifestPath, '{bad json');
+      assert.deepEqual(restoreFromSnapshotDir(tmpDir, snapDir), { ok: false, restored: [] });
+
+      // Existed=true file deleted on disk -> recreated; existed=false file absent on disk -> no-op
+      const delRel = 'sub/recreated.ts';
+      const absentRel = 'sub/never-created.ts';
+      const delBuf = Buffer.from('recreated-bytes');
+      const delHash = crypto.createHash('sha256').update(delBuf).digest('hex');
+      const delKey = crypto.createHash('sha256').update(delRel).digest('hex').slice(0, 16);
+      const absentKey = crypto.createHash('sha256').update(absentRel).digest('hex').slice(0, 16);
+
+      fs.writeFileSync(path.join(snapDir, `${delKey}.bak`), delBuf);
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          entries: [
+            { relPath: delRel, existed: true, hash: delHash, key: delKey },
+            { relPath: absentRel, existed: false, hash: null, key: absentKey },
+          ],
+        }),
+      );
+
+      const res = restoreFromSnapshotDir(tmpDir, snapDir);
+      assert.deepEqual(res, { ok: true, restored: [delRel] });
+      assert.equal(fs.readFileSync(path.join(tmpDir, delRel), 'utf8'), 'recreated-bytes');
+      assert.equal(fs.existsSync(path.join(tmpDir, absentRel)), false);
+    } finally {
+      cleanup(snapDir);
+    }
+  });
+});
