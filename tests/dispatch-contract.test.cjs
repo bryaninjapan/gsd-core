@@ -1530,3 +1530,225 @@ describe('dispatch-contract mutation hardening round 2', () => {
     }
   });
 });
+
+describe('dispatch-contract mutation hardening round 3', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempProject();
+  });
+
+  afterEach(() => {
+    cleanup(tmpDir);
+  });
+
+  test('aggregateSeverityCounts empty, mergeFindingMaxSeverity single-field isolation, and reviewPath absence', () => {
+    assert.deepEqual(aggregateSeverityCounts([]), {
+      criticalCount: 0,
+      warningCount: 0,
+      infoCount: 0,
+      total: 0,
+      driftCount: 0,
+      preDowngrade: { criticalCount: 0, warningCount: 0, infoCount: 0, total: 0 },
+    });
+
+    // Single-field isolation for each of the 6 equality checks in mergeFindingMaxSeverity
+    const base = makeFinding({
+      id: 'ISO-1',
+      severity: 'info',
+      preDowngradeSeverity: 'info',
+      driftDetected: false,
+      driftFields: ['a'],
+      downgraded: false,
+      evidenceStatus: 'verified',
+    });
+
+    // 1) Only preDowngradeSeverity increases
+    const mPre = deduplicateCrossFormatFindings(
+      [makeFinding({ ...base, preDowngradeSeverity: 'warning' })],
+      [base],
+    );
+    assert.notEqual(mPre[0], base);
+    assert.equal(mPre[0].preDowngradeSeverity, 'warning');
+    assert.equal(mPre[0].severity, 'info');
+
+    // 2) Only severity increases (info -> warning)
+    const mSev = deduplicateCrossFormatFindings(
+      [makeFinding({ ...base, severity: 'warning' })],
+      [base],
+    );
+    assert.notEqual(mSev[0], base);
+    assert.equal(mSev[0].severity, 'warning');
+
+    // 3) Only driftDetected flips false -> true
+    const mDrift = deduplicateCrossFormatFindings(
+      [makeFinding({ ...base, driftDetected: true })],
+      [base],
+    );
+    assert.notEqual(mDrift[0], base);
+    assert.equal(mDrift[0].driftDetected, true);
+
+    // 4) Only driftFields grows
+    const mFields = deduplicateCrossFormatFindings(
+      [makeFinding({ ...base, driftFields: ['b'] })],
+      [base],
+    );
+    assert.notEqual(mFields[0], base);
+    assert.deepEqual(mFields[0].driftFields, ['a', 'b']);
+
+    // 5) Only downgraded flips false -> true
+    const mDown = deduplicateCrossFormatFindings(
+      [makeFinding({ ...base, downgraded: true })],
+      [base],
+    );
+    assert.notEqual(mDown[0], base);
+    assert.equal(mDown[0].downgraded, true);
+
+    // 6) Only evidenceStatus changes verified -> unchecked
+    const mStat = deduplicateCrossFormatFindings(
+      [makeFinding({ ...base, evidenceStatus: 'unchecked' })],
+      [base],
+    );
+    assert.notEqual(mStat[0], base);
+    assert.equal(mStat[0].evidenceStatus, 'unchecked');
+
+    // mapLaneOutcomeToDispatchStatus: reviewPath key omitted when undefined, detail beats reason, status null ok
+    const noRp = mapLaneOutcomeToDispatchStatus({ ok: false, slug: 's', detail: 'det', reason: 'rsn' }, {});
+    assert.equal('reviewPath' in noRp, false);
+    assert.equal(noRp.detail, 'det');
+
+    const nullStatusOk = mapLaneOutcomeToDispatchStatus({ ok: true, stubbed: false, slug: 's' }, { status: null, reviewText: 'ok' });
+    assert.equal(nullStatusOk.kind, 'ok');
+    assert.equal('reviewPath' in nullStatusOk, false);
+  });
+
+  test('trackFindingRecurrence non-empty id alias fallback and multi-candidate alias loop', () => {
+    const prev = [
+      makeFinding({ id: 'OLD-1', evidenceFile: 'src/l.ts', evidenceLine: 1, dimension: 'sec', title: 'alpha', description: 'src/l.ts:1 alpha', recurrence: 1 }),
+      makeFinding({ id: 'OLD-2', evidenceFile: 'src/l.ts', evidenceLine: 100, dimension: 'sec', title: 'beta', description: 'src/l.ts:100 beta', recurrence: 4 }),
+    ];
+    // Both bucket 0 and bucket 6; test two findings in SAME bucket where first is consumed and second matches
+    const prevSameBucket = [
+      makeFinding({ id: 'P-1', evidenceFile: 'src/l.ts', evidenceLine: 1, dimension: 'sec', title: 'first', description: 'src/l.ts:1', recurrence: 1 }),
+      makeFinding({ id: 'P-2', evidenceFile: 'src/l.ts', evidenceLine: 2, dimension: 'sec', title: 'second', description: 'src/l.ts:2', recurrence: 5 }),
+    ];
+    const curr = [
+      makeFinding({ id: 'P-1', evidenceFile: 'src/l.ts', evidenceLine: 1, dimension: 'sec', description: 'src/l.ts:1' }),
+      makeFinding({ id: 'NEW-ID', evidenceFile: 'src/l.ts', evidenceLine: 3, dimension: 'sec', description: 'src/l.ts:3' }),
+    ];
+    const out = trackFindingRecurrence(prevSameBucket, curr);
+    assert.equal(out[0].recurrence, 2);
+    assert.equal(out[1].recurrence, 6);
+    assert.equal(prev.length, 2);
+  });
+
+  test('parseCurrentReviewFindings, readCurrentReviewFindingsFromDir, and verifyFindingEvidence edge cases', () => {
+    const md = [
+      '### CR-01:   ',
+      'src/a.ts:1 body',
+      '### CR-02',
+      '### WR-03: severity: HIGH',
+      'src/a.ts:2 high',
+      '### IN-04: [FATAL]',
+      'src/a.ts:3 fatal',
+      '### CR-05: [BLOCKER]',
+      'src/a.ts:4 blocker',
+      '### BL-06: **Severity:** CRITICAL',
+      'src/a.ts:5 crit',
+    ].join('\n');
+    const parsed = parseCurrentReviewFindings(md);
+    assert.equal(parsed.length, 6);
+    assert.equal(parsed[0].title, undefined);
+    assert.equal(parsed[0].description, 'src/a.ts:1 body');
+    assert.equal(parsed[1].description, '');
+    assert.equal(parsed[2].driftDetected, true);
+    assert.equal(parsed[2].severity, 'critical');
+    assert.equal(parsed[3].driftDetected, true);
+    assert.equal(parsed[3].severity, 'critical');
+    assert.equal(parsed[4].driftDetected, false);
+    assert.equal(parsed[5].driftDetected, false);
+
+    // Phase dir with non-review file only -> []
+    const nonRevPhase = path.join(tmpDir, '.planning', 'phases', '05-nonrev');
+    fs.mkdirSync(nonRevPhase, { recursive: true });
+    fs.writeFileSync(path.join(nonRevPhase, '05-01-PLAN.md'), '# Plan\n', 'utf8');
+    const nonRevRes = loadOpenFindingsWithHistory(nonRevPhase);
+    assert.equal(nonRevRes.ok, true);
+    assert.deepEqual(nonRevRes.findings, []);
+
+    // verifyFindingEvidence: directory instead of file, multi-citation second fails, evidenceFile without evidenceLine, unreadable plan
+    fs.mkdirSync(path.join(tmpDir, 'src', 'adir'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'good.ts'), 'a\nb\n', 'utf8');
+
+    const dirCite = verifyFindingEvidence(
+      makeFinding({ id: 'CR-D1', description: 'src/adir:1 dir', evidenceFile: 'src/adir', evidenceLine: 1 }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(dirCite.downgraded, true);
+    assert.equal(dirCite.downgradeReason, 'cited file does not exist: src/adir');
+
+    const multiCite = verifyFindingEvidence(
+      makeFinding({ id: 'CR-M9', description: 'src/good.ts:1 ok and src/missing.ts:1 bad', evidenceFile: undefined, evidenceLine: undefined }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(multiCite.downgraded, true);
+    assert.equal(multiCite.downgradeReason, 'cited file does not exist: src/missing.ts');
+
+    const fileOnlyNoLine = verifyFindingEvidence(
+      makeFinding({ id: 'CR-F1', description: 'src/good.ts:1 in desc', evidenceFile: 'src/good.ts', evidenceLine: undefined }),
+      { repoRoot: tmpDir },
+    );
+    assert.equal(fileOnlyNoLine.downgraded, false);
+
+    // Task with regex metacharacters + unreadable plan directory
+    const pDir = path.join(tmpDir, '.planning', 'phases', '05-p');
+    fs.mkdirSync(pDir, { recursive: true });
+    fs.writeFileSync(path.join(pDir, '05-01-PLAN.md'), 'Run Task 1.2 (a) now\n', 'utf8');
+    const regexTask = verifyFindingEvidence(
+      makeFinding({
+        id: 'BL-RT',
+        sourceKind: 'plan',
+        plan: '05-01',
+        task: 'Task 1.2 (a)',
+        requiredProperty: 'p',
+        description: 'd',
+        evidenceFile: undefined,
+        evidenceLine: undefined,
+      }),
+      { phaseDir: pDir },
+    );
+    assert.equal(regexTask.downgraded, false);
+  });
+
+  test('parsePlanIssuesToFindings bullet/kv edge cases and stripQuotedAndFencedLines 4-space/unclosed/case-insensitive', () => {
+    const planMd = [
+      '## Issues',
+      'orphan_kv: ignored',
+      '- plain bullet without kv or bracket',
+      '- id: CR-01',
+      '  severity: INFO',
+      '  issue: Issue fallback',
+      '- id: IN-02',
+      '  severity: BLOCKER',
+      '  description: IN with BLOCKER drifts',
+    ].join('\n');
+    const issues = parsePlanIssuesToFindings(planMd);
+    assert.equal(issues.length, 2);
+    assert.equal(issues[0].id, 'CR-01');
+    assert.equal(issues[0].driftDetected, false);
+    assert.equal(issues[0].description, 'Issue fallback');
+    assert.equal(issues[1].id, 'IN-02');
+    assert.equal(issues[1].driftDetected, true);
+
+    // 4-space indented pass rejected, unclosed fence rejected, case-insensitive + one-sided quote accepted
+    assert.equal(parseCheckOutput('plan-check', '    ## Result\n    PASSED').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '```\n## Result\nPASSED').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '## Result\n<!-- c1 -->\n\n<!-- c2 -->\nPASSED').ok, true);
+    assert.equal(parseCheckOutput('plan-check', '## Result\n<!-- unclosed\nPASSED').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '"\nSTATUS: PASSED').ok, false);
+    assert.equal(parseCheckOutput('plan-check', 'STATUS: PASSED\n"').ok, false);
+    assert.equal(parseCheckOutput('plan-check', 'STATUS: PASSED').ok, true);
+    assert.equal(parseCheckOutput('code-review', '## summary\nlgtm').ok, true);
+    assert.equal(parseCheckOutput('plan-check', '## result\npassed').ok, true);
+  });
+});
