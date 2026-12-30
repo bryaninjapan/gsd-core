@@ -97,6 +97,15 @@ function buildIntegrationContract(opts) {
             reason: `Unmapped active requirement IDs in integration contract: ${missingIds.join(', ')}`,
         };
     }
+    const requiredSet = new Set(requiredIds);
+    const extraIds = [...byId.keys()].filter((id) => !requiredSet.has(id));
+    if (extraIds.length > 0) {
+        return {
+            ok: false,
+            missingIds: [],
+            reason: `Extra unmapped integration contract entry IDs: ${extraIds.join(', ')}`,
+        };
+    }
     const sortedEntries = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
     const doc = {
         generatedAt: new Date().toISOString(),
@@ -167,6 +176,7 @@ function buildBasenameIndex(rootResolved) {
  */
 function verifyFileLineCitations(repoRoot, citations) {
     const rootResolved = node_path_1.default.resolve(repoRoot);
+    const rootReal = node_fs_1.default.realpathSync(rootResolved);
     const verified = [];
     const failures = [];
     let basenameIndex = null;
@@ -204,7 +214,13 @@ function verifyFileLineCitations(repoRoot, citations) {
                 continue;
             }
         }
-        const content = node_fs_1.default.readFileSync(candidate, 'utf8');
+        const candidateReal = node_fs_1.default.realpathSync(candidate);
+        const realRel = node_path_1.default.relative(rootReal, candidateReal);
+        if (realRel.startsWith('..') || node_path_1.default.isAbsolute(realRel)) {
+            failures.push(`${c.raw}: symlink escapes repoRoot`);
+            continue;
+        }
+        const content = node_fs_1.default.readFileSync(candidateReal, 'utf8');
         const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
         if (c.line > lineCount) {
             failures.push(`${c.raw}: line ${c.line} exceeds file line count (${lineCount})`);
@@ -224,23 +240,61 @@ async function runIntegrationCheckLane(opts) {
         throw new Error(`Missing integration contract at ${contractPath}; run buildIntegrationContract first`);
     }
     const agentPrompt = node_fs_1.default.readFileSync(agentPath, 'utf8');
-    const contractRaw = node_fs_1.default.readFileSync(contractPath, 'utf8');
-    const contractIds = [];
+    const outPath = opts.outputPath ?? node_path_1.default.join(opts.repoRoot, '.planning', exports.INTEGRATION_CHECK_FILENAME);
+    let contractRaw;
     try {
-        const parsedContract = JSON.parse(contractRaw);
-        if (Array.isArray(parsedContract.entries)) {
-            for (const item of parsedContract.entries) {
-                if (item && typeof item === 'object' && 'id' in item) {
-                    const rawId = item.id;
-                    if (typeof rawId === 'string' && rawId.trim().length > 0) {
-                        contractIds.push(rawId.trim());
-                    }
-                }
+        contractRaw = node_fs_1.default.readFileSync(contractPath, 'utf8');
+    }
+    catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+            ok: false,
+            verdict: 'FAIL',
+            outputPath: outPath,
+            verifiedCitations: [],
+            failures: [`Failed to read integration contract at ${contractPath}: ${detail}`],
+        };
+    }
+    const contractIds = [];
+    let parsedContract;
+    try {
+        parsedContract = JSON.parse(contractRaw);
+    }
+    catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+            ok: false,
+            verdict: 'FAIL',
+            outputPath: outPath,
+            verifiedCitations: [],
+            failures: [`Malformed integration contract JSON at ${contractPath}: ${detail}`],
+        };
+    }
+    if (!parsedContract || typeof parsedContract !== 'object' || !Array.isArray(parsedContract.entries)) {
+        return {
+            ok: false,
+            verdict: 'FAIL',
+            outputPath: outPath,
+            verifiedCitations: [],
+            failures: [`Invalid integration contract at ${contractPath}: "entries" must be a non-empty array`],
+        };
+    }
+    for (const item of parsedContract.entries) {
+        if (item && typeof item === 'object' && 'id' in item) {
+            const rawId = item.id;
+            if (typeof rawId === 'string' && rawId.trim().length > 0) {
+                contractIds.push(rawId.trim());
             }
         }
     }
-    catch {
-        // ignore malformed contract JSON here; handled below if needed
+    if (contractIds.length === 0) {
+        return {
+            ok: false,
+            verdict: 'FAIL',
+            outputPath: outPath,
+            verifiedCitations: [],
+            failures: [`Empty integration contract at ${contractPath}: no valid entry IDs found`],
+        };
     }
     const prompt = [
         agentPrompt,
@@ -283,7 +337,6 @@ async function runIntegrationCheckLane(opts) {
         failures.push('Integration checker did not produce an explicit VERDICT: PASS without FAIL');
     }
     const verdict = failures.length === 0 ? 'PASS' : 'FAIL';
-    const outPath = opts.outputPath ?? node_path_1.default.join(opts.repoRoot, '.planning', exports.INTEGRATION_CHECK_FILENAME);
     node_fs_1.default.mkdirSync(node_path_1.default.dirname(outPath), { recursive: true });
     const stderrTail = (res.stderr ?? '').trim().slice(-2000);
     const report = [

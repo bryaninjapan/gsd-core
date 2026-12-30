@@ -134,7 +134,7 @@ case "$DISPATCH_LOOP" in true|false) ;; *) echo "ERROR: malformed workflow.dispa
 When `"true"`, normalize `AUTO_MODE` (`--auto` / `FIX_AUTO`) and `PHASE_NUMBER` and execute (fail-closed if `dispatch-loop run` fails without producing `DISPATCH-STATE.json`):
 ```bash
 PHASE_NUMBER="${PHASE_NUMBER:-${PHASE_ARG:-${phase_number:-}}}"
-AUTO_MODE="${AUTO_MODE:-${FIX_AUTO:-false}}"; case " $ARGUMENTS " in *" --auto "*) AUTO_MODE=true ;; esac
+AUTO_MODE="${AUTO_MODE:-${FIX_AUTO:-false}}"
 AUTO_FLAG=""; if [ "$AUTO_MODE" = "true" ]; then AUTO_FLAG="--auto"; fi
 : "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_NUMBER}" --kind code ${AUTO_FLAG} ${GSD_WS:+--ws=${GSD_WS##* }} || { [ -f "${PHASE_DIR}/DISPATCH-STATE.json" ] || { echo "ERROR: dispatch-loop run failed without DISPATCH-STATE.json" >&2; exit 1; }; }
 ```

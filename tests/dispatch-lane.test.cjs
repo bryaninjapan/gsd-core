@@ -987,6 +987,7 @@ describe('dispatch-lane mutation hardening round 1 (pure logic)', () => {
   });
 
   test('checklist 3: extractOpenCodeSessionId & collectExtraProtectedPaths via executeDispatchRole', async () => {
+    seedCalibrationRecord(tmpDir);
     const cfgPath = path.join(tmpDir, '.planning', 'config.json');
     fs.writeFileSync(
       cfgPath,
@@ -2175,6 +2176,27 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
     assert.equal(missingCal.state.zeroWarning, false);
     assert.equal(missingCal.state.autoMode, false);
     assert.match(missingCal.error, /Missing calibration record/);
+
+    // 2c) SEC-01 / IN-01: direct executeDispatchRole calls also fail closed without calibration (and never spawn)
+    let directSpawnCalled = false;
+    const directMissingCal = await executeDispatchRole({
+      repoRoot: tmpDir,
+      phaseDir,
+      stateFilePath: path.join(phaseDir, 'DISPATCH-STATE.json'),
+      role: 'check',
+      config: readDispatchLoopConfig(tmpDir),
+      openFindings: [],
+      readOnlyAgentSupported: true,
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async () => {
+        directSpawnCalled = true;
+        return { status: 0, stdout: '## Result\nPASSED\n', stderr: '' };
+      },
+    });
+    assert.equal(directMissingCal.dispatchStatus.kind, 'dispatch_failed');
+    assert.match(directMissingCal.dispatchStatus.detail ?? '', /Missing calibration record/);
+    assert.equal(directSpawnCalled, false);
 
     // 2b) Re-seed calibration; corrupt logbook tail -> fail-closed pre-flight
     seedCalibrationRecord(tmpDir, 'nararouter/gpt-6-luna-free');

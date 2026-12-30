@@ -293,6 +293,127 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
     const traversal = verifyFileLineCitations(dir, extractFileLineCitations('../secret.txt:1'));
     assert.equal(traversal.ok, false);
     assert.match(traversal.failures[0], /escapes repoRoot/);
+
+    // 5) SEC-02 / IN-03: symlink/junction escape outside repoRoot rejected via fs.realpathSync
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-int-outside-'));
+    try {
+      fs.writeFileSync(path.join(outsideDir, 'leaked.cts'), 'secret1\nsecret2\n', 'utf8');
+      const linkPath = path.join(dir, 'linked-outside');
+      let usedSymlink = false;
+      try {
+        fs.symlinkSync(outsideDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+        usedSymlink = true;
+      } catch (err) {
+        if (err && err.code !== 'EPERM') throw err;
+      }
+      if (usedSymlink) {
+        const symlinkEscape = verifyFileLineCitations(
+          dir,
+          extractFileLineCitations('Found at linked-outside/leaked.cts:1'),
+        );
+        assert.equal(symlinkEscape.ok, false);
+        assert.match(symlinkEscape.failures[0], /symlink escapes repoRoot/);
+      } else {
+        const origRealpath = fs.realpathSync;
+        const escapeTarget = path.join(outsideDir, 'leaked.cts');
+        const realInside = path.join(dir, 'src', 'real.cts');
+        const mockReal = test.mock.method(fs, 'realpathSync', (p) => {
+          if (path.resolve(String(p)) === path.resolve(realInside)) return escapeTarget;
+          return origRealpath(p);
+        });
+        try {
+          const symlinkEscape = verifyFileLineCitations(
+            dir,
+            extractFileLineCitations('Found at src/real.cts:1'),
+          );
+          assert.equal(symlinkEscape.ok, false);
+          assert.match(symlinkEscape.failures[0], /symlink escapes repoRoot/);
+        } finally {
+          mockReal.mock.restore();
+        }
+      }
+    } finally {
+      cleanup(outsideDir);
+    }
+
+    // 6) SEC-03 / GATE-04: buildIntegrationContract rejects extra unmapped entries
+    const extraRes = buildIntegrationContract({
+      repoRoot: dir,
+      entries: [
+        { id: 'GATE-04', from: 'a', to: 'b', contract: 'c', evidence: 'src/real.cts:1' },
+        { id: 'EXTRA-99', from: 'x', to: 'y', contract: 'z', evidence: 'src/real.cts:2' },
+      ],
+    });
+    assert.equal(extraRes.ok, false);
+    if (!extraRes.ok) {
+      assert.match(extraRes.reason, /Extra unmapped integration contract entry IDs: EXTRA-99/);
+    }
+
+    // 7) SEC-03 / GATE-04: runIntegrationCheckLane fails closed before spawning on malformed/empty/non-array/unreadable contract JSON
+    const badJsonPath = path.join(dir, '.planning', 'BAD-CONTRACT.json');
+    fs.writeFileSync(badJsonPath, '{not-valid-json', 'utf8');
+    let spawnCalledOnBad = false;
+    const badJsonRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: badJsonPath,
+      asyncSpawn: async () => {
+        spawnCalledOnBad = true;
+        return { status: 0, stdout: 'VERDICT: PASS\n', stderr: '' };
+      },
+    });
+    assert.equal(badJsonRes.ok, false);
+    assert.equal(badJsonRes.verdict, 'FAIL');
+    assert.equal(spawnCalledOnBad, false);
+    assert.match(badJsonRes.failures[0], /Malformed integration contract JSON/);
+
+    const emptyEntriesPath = path.join(dir, '.planning', 'EMPTY-ENTRIES.json');
+    fs.writeFileSync(emptyEntriesPath, JSON.stringify({ entries: [] }), 'utf8');
+    const emptyEntriesRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: emptyEntriesPath,
+      asyncSpawn: async () => {
+        spawnCalledOnBad = true;
+        return { status: 0, stdout: 'VERDICT: PASS\n', stderr: '' };
+      },
+    });
+    assert.equal(emptyEntriesRes.ok, false);
+    assert.equal(emptyEntriesRes.verdict, 'FAIL');
+    assert.equal(spawnCalledOnBad, false);
+    assert.match(emptyEntriesRes.failures[0], /Empty integration contract/);
+
+    const nonArrayPath = path.join(dir, '.planning', 'NON-ARRAY.json');
+    fs.writeFileSync(nonArrayPath, JSON.stringify({ entries: 'nope' }), 'utf8');
+    const nonArrayRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: nonArrayPath,
+      asyncSpawn: async () => {
+        spawnCalledOnBad = true;
+        return { status: 0, stdout: 'VERDICT: PASS\n', stderr: '' };
+      },
+    });
+    assert.equal(nonArrayRes.ok, false);
+    assert.equal(nonArrayRes.verdict, 'FAIL');
+    assert.equal(spawnCalledOnBad, false);
+    assert.match(nonArrayRes.failures[0], /must be a non-empty array/);
+
+    const dirAsContractPath = path.join(dir, '.planning', 'DIR-CONTRACT.json');
+    fs.mkdirSync(dirAsContractPath, { recursive: true });
+    const dirReadRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: dirAsContractPath,
+      asyncSpawn: async () => {
+        spawnCalledOnBad = true;
+        return { status: 0, stdout: 'VERDICT: PASS\n', stderr: '' };
+      },
+    });
+    assert.equal(dirReadRes.ok, false);
+    assert.equal(dirReadRes.verdict, 'FAIL');
+    assert.equal(spawnCalledOnBad, false);
+    assert.match(dirReadRes.failures[0], /Failed to read integration contract/);
   } finally {
     cleanup(dir);
   }

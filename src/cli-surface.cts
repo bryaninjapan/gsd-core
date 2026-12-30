@@ -1201,6 +1201,7 @@ const NEEDS: Record<string, string[][]> = {
   'config-set': [['<2>']],
   'config-set-model-profile': [ONE],
   'context-predicates': [['class', 'prefix', 'contains']],
+  'dispatch-loop': [['phase']],
   'estimate-check': each('tokens'),
   'eval.score': each('covered', 'total', 'infra'),
   'extract-messages': [ONE],

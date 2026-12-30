@@ -192,10 +192,17 @@ describe('dispatch-cli (WIRE-01)', () => {
     assert.equal(ambig.success, false);
     assert.match(ambig.error, /ambiguous phase/);
 
-    // DEBT-01: Workflow wiring invariants in plan-phase.md, code-review.md, code-review-fix.md
+    // DEBT-01: Workflow wiring invariants in plan-phase.md (via dispatch-loop-gate.md), code-review.md, code-review-fix.md
     const wfRoot = path.resolve(__dirname, '..', 'gsd-core', 'workflows');
-    for (const wfName of ['plan-phase.md', 'code-review.md', 'code-review-fix.md']) {
-      const wfText = fs.readFileSync(path.join(wfRoot, wfName), 'utf8');
+    const refRoot = path.resolve(__dirname, '..', 'gsd-core', 'references');
+    const planPhaseText = fs.readFileSync(path.join(wfRoot, 'plan-phase.md'), 'utf8');
+    assert.match(planPhaseText, /gsd-core\/references\/dispatch-loop-gate\.md/);
+    const gateTexts = [
+      fs.readFileSync(path.join(refRoot, 'dispatch-loop-gate.md'), 'utf8'),
+      fs.readFileSync(path.join(wfRoot, 'code-review.md'), 'utf8'),
+      fs.readFileSync(path.join(wfRoot, 'code-review-fix.md'), 'utf8'),
+    ];
+    for (const wfText of gateTexts) {
       assert.match(wfText, /malformed workflow\.dispatch_loop\.enabled/);
       assert.match(wfText, /dispatch-loop run failed without DISPATCH-STATE\.json/);
       assert.match(wfText, /ESCALATED.*CONFLICT.*must NOT proceed|ESCALATED.*CONFLICT.*do NOT proceed/i);

@@ -637,6 +637,19 @@ async function executeDispatchRole(opts) {
             touchedFiles: [],
         };
     }
+    const calRes = (0, calibration_cjs_1.verifyCalibratedModel)(opts.repoRoot, opts.config.model ?? '');
+    if (!calRes.ok) {
+        return {
+            dispatchStatus: {
+                kind: 'dispatch_failed',
+                slug: 'opencode',
+                reason: 'unavailable',
+                detail: calRes.reason,
+            },
+            rawOutput: '',
+            touchedFiles: [],
+        };
+    }
     const iso = resolveDispatchIsolationOrAbort(opts.repoRoot, opts.isolationOverride, opts.allowNonWorktreeForTest);
     if (!iso.ok) {
         return {
@@ -1177,17 +1190,15 @@ async function runDispatchLoopController(opts) {
             error: 'workflow.dispatch_loop.verify_commands is empty (fail-closed; set allow_empty_verify: true to bypass)',
         };
     }
-    if (opts.skipCalibrationForTest !== true) {
-        const calRes = (0, calibration_cjs_1.verifyCalibratedModel)(opts.repoRoot, cfg.model ?? '');
-        if (!calRes.ok) {
-            const initial = (0, loop_cjs_1.createInitialLoopState)(opts.mode, {
-                maxRounds: cfg.maxRounds,
-                zeroWarning: cfg.zeroWarning,
-                maxTotalRetries: cfg.maxTotalRetries,
-                autoMode: opts.autoMode ?? false,
-            });
-            return { ok: false, state: initial, verifySkipped: false, error: calRes.reason };
-        }
+    const calRes = (0, calibration_cjs_1.verifyCalibratedModel)(opts.repoRoot, cfg.model ?? '');
+    if (!calRes.ok) {
+        const initial = (0, loop_cjs_1.createInitialLoopState)(opts.mode, {
+            maxRounds: cfg.maxRounds,
+            zeroWarning: cfg.zeroWarning,
+            maxTotalRetries: cfg.maxTotalRetries,
+            autoMode: opts.autoMode ?? false,
+        });
+        return { ok: false, state: initial, verifySkipped: false, error: calRes.reason };
     }
     const logbookPath = node_path_1.default.join(opts.phaseDir, logbook_cjs_1.LOGBOOK_FILENAME);
     const lbTail = (0, logbook_cjs_1.validateLogbookTail)(logbookPath);

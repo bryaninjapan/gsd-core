@@ -1170,7 +1170,11 @@
         "slot": "value"
       },
       "required": [],
-      "needs": [],
+      "needs": [
+        [
+          "phase"
+        ]
+      ],
       "workstreamScoped": true
     },
     {

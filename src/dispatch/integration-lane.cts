@@ -129,6 +129,16 @@ export function buildIntegrationContract(opts: {
     };
   }
 
+  const requiredSet = new Set(requiredIds);
+  const extraIds = [...byId.keys()].filter((id) => !requiredSet.has(id));
+  if (extraIds.length > 0) {
+    return {
+      ok: false,
+      missingIds: [],
+      reason: `Extra unmapped integration contract entry IDs: ${extraIds.join(', ')}`,
+    };
+  }
+
   const sortedEntries = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
   const doc: IntegrationContractDocument = {
     generatedAt: new Date().toISOString(),
@@ -204,6 +214,7 @@ export function verifyFileLineCitations(
   citations: readonly FileLineCitation[],
 ): FileLineVerificationResult {
   const rootResolved = path.resolve(repoRoot);
+  const rootReal = fs.realpathSync(rootResolved);
   const verified: FileLineCitation[] = [];
   const failures: string[] = [];
   let basenameIndex: Map<string, string[]> | null = null;
@@ -239,7 +250,13 @@ export function verifyFileLineCitations(
         continue;
       }
     }
-    const content = fs.readFileSync(candidate, 'utf8');
+    const candidateReal = fs.realpathSync(candidate);
+    const realRel = path.relative(rootReal, candidateReal);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      failures.push(`${c.raw}: symlink escapes repoRoot`);
+      continue;
+    }
+    const content = fs.readFileSync(candidateReal, 'utf8');
     const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
     if (c.line > lineCount) {
       failures.push(`${c.raw}: line ${c.line} exceeds file line count (${lineCount})`);
@@ -277,22 +294,59 @@ export async function runIntegrationCheckLane(opts: {
   }
 
   const agentPrompt = fs.readFileSync(agentPath, 'utf8');
-  const contractRaw = fs.readFileSync(contractPath, 'utf8');
-  const contractIds: string[] = [];
+  const outPath = opts.outputPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CHECK_FILENAME);
+  let contractRaw: string;
   try {
-    const parsedContract = JSON.parse(contractRaw) as { entries?: unknown };
-    if (Array.isArray(parsedContract.entries)) {
-      for (const item of parsedContract.entries) {
-        if (item && typeof item === 'object' && 'id' in item) {
-          const rawId = (item as { id?: unknown }).id;
-          if (typeof rawId === 'string' && rawId.trim().length > 0) {
-            contractIds.push(rawId.trim());
-          }
-        }
+    contractRaw = fs.readFileSync(contractPath, 'utf8');
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      verdict: 'FAIL',
+      outputPath: outPath,
+      verifiedCitations: [],
+      failures: [`Failed to read integration contract at ${contractPath}: ${detail}`],
+    };
+  }
+  const contractIds: string[] = [];
+  let parsedContract: { entries?: unknown };
+  try {
+    parsedContract = JSON.parse(contractRaw) as { entries?: unknown };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      verdict: 'FAIL',
+      outputPath: outPath,
+      verifiedCitations: [],
+      failures: [`Malformed integration contract JSON at ${contractPath}: ${detail}`],
+    };
+  }
+  if (!parsedContract || typeof parsedContract !== 'object' || !Array.isArray(parsedContract.entries)) {
+    return {
+      ok: false,
+      verdict: 'FAIL',
+      outputPath: outPath,
+      verifiedCitations: [],
+      failures: [`Invalid integration contract at ${contractPath}: "entries" must be a non-empty array`],
+    };
+  }
+  for (const item of parsedContract.entries) {
+    if (item && typeof item === 'object' && 'id' in item) {
+      const rawId = (item as { id?: unknown }).id;
+      if (typeof rawId === 'string' && rawId.trim().length > 0) {
+        contractIds.push(rawId.trim());
       }
     }
-  } catch {
-    // ignore malformed contract JSON here; handled below if needed
+  }
+  if (contractIds.length === 0) {
+    return {
+      ok: false,
+      verdict: 'FAIL',
+      outputPath: outPath,
+      verifiedCitations: [],
+      failures: [`Empty integration contract at ${contractPath}: no valid entry IDs found`],
+    };
   }
   const prompt = [
     agentPrompt,
@@ -347,7 +401,6 @@ export async function runIntegrationCheckLane(opts: {
   }
 
   const verdict: 'PASS' | 'FAIL' = failures.length === 0 ? 'PASS' : 'FAIL';
-  const outPath = opts.outputPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CHECK_FILENAME);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
   const stderrTail = (res.stderr ?? '').trim().slice(-2000);

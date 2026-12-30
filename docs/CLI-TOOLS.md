@@ -1575,6 +1575,7 @@ node gsd-tools.cjs dispatch-loop status --phase <N> [--cwd <repo>] [--json] [--r
 node gsd-tools.cjs dispatch-loop resolve --phase <N> --action <proceed|adjust|conflict> [--resolution <text>] [--slot <key>] [--cwd <repo>] [--json] [--raw]
 node gsd-tools.cjs dispatch-loop calibrate --model <model> [--cwd <repo>] [--json] [--raw]
 node gsd-tools.cjs dispatch-loop logbook-audit [--cwd <repo>] [--json] [--raw]
+node gsd-tools.cjs dispatch-loop integration-contract --entries <path> [--requirements <path>] [--contract <path>] [--cwd <repo>] [--json] [--raw]
 node gsd-tools.cjs dispatch-loop integration-check [--model <model>] [--contract <path>] [--cwd <repo>] [--json] [--raw]
 ```
 

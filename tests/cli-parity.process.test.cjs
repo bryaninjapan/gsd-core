@@ -372,6 +372,7 @@ test('the commands runCliSync cannot serve (#6333)', async (t) => {
       'capability',
       'classify-confidence',
       'detect-custom-files',
+      'dispatch-loop',
       'migrate-config',
       'package-legitimacy',
       'prompt-budget',

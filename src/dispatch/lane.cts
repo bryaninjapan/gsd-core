@@ -729,8 +729,6 @@ export interface ExecuteRoleOptions {
   readonly isolationOverride?: () => IsolationResolution;
   readonly allowNonWorktreeForTest?: boolean;
   readonly hasBinaryOverride?: (name: string) => boolean;
-  /** Test-only bypass; never exposed to CLI flags. */
-  readonly skipCalibrationForTest?: boolean;
 }
 
 export interface ExecuteRoleOutcome {
@@ -782,6 +780,19 @@ export async function executeDispatchRole(opts: ExecuteRoleOptions): Promise<Exe
         slug: 'opencode',
         reason: 'unavailable',
         detail: 'Read-only --agent plan is not confirmed on opencode (fail-closed; refusing --auto fallback)',
+      },
+      rawOutput: '',
+      touchedFiles: [],
+    };
+  }
+  const calRes = verifyCalibratedModel(opts.repoRoot, opts.config.model ?? '');
+  if (!calRes.ok) {
+    return {
+      dispatchStatus: {
+        kind: 'dispatch_failed',
+        slug: 'opencode',
+        reason: 'unavailable',
+        detail: calRes.reason,
       },
       rawOutput: '',
       touchedFiles: [],
@@ -1099,8 +1110,6 @@ export interface ControllerOptions {
   readonly isolationOverride?: () => IsolationResolution;
   readonly allowNonWorktreeForTest?: boolean;
   readonly hasBinaryOverride?: (name: string) => boolean;
-  /** Test-only bypass; never exposed to CLI flags. */
-  readonly skipCalibrationForTest?: boolean;
 }
 
 export interface ControllerResult {
@@ -1366,17 +1375,15 @@ export async function runDispatchLoopController(opts: ControllerOptions): Promis
     };
   }
 
-  if (opts.skipCalibrationForTest !== true) {
-    const calRes = verifyCalibratedModel(opts.repoRoot, cfg.model ?? '');
-    if (!calRes.ok) {
-      const initial = createInitialLoopState(opts.mode, {
-        maxRounds: cfg.maxRounds,
-        zeroWarning: cfg.zeroWarning,
-        maxTotalRetries: cfg.maxTotalRetries,
-        autoMode: opts.autoMode ?? false,
-      });
-      return { ok: false, state: initial, verifySkipped: false, error: calRes.reason };
-    }
+  const calRes = verifyCalibratedModel(opts.repoRoot, cfg.model ?? '');
+  if (!calRes.ok) {
+    const initial = createInitialLoopState(opts.mode, {
+      maxRounds: cfg.maxRounds,
+      zeroWarning: cfg.zeroWarning,
+      maxTotalRetries: cfg.maxTotalRetries,
+      autoMode: opts.autoMode ?? false,
+    });
+    return { ok: false, state: initial, verifySkipped: false, error: calRes.reason };
   }
 
   const logbookPath = path.join(opts.phaseDir, LOGBOOK_FILENAME);
