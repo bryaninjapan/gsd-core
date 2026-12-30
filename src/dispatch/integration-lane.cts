@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AsyncSpawnFn } from './lane.cjs';
 import { readOnlyGitEnv } from '../read-only-git-env.cjs';
+import { escapeRegex } from '../pattern.cjs';
 
 export const INTEGRATION_CONTRACT_FILENAME = 'INTEGRATION-CONTRACT.json';
 export const INTEGRATION_CHECK_FILENAME = 'INTEGRATION-CHECK.md';
@@ -109,6 +110,13 @@ export function buildIntegrationContract(opts: {
         reason: `Incomplete integration contract entry for "${entry.id || '<unknown>'}"`,
       };
     }
+    if (byId.has(entry.id)) {
+      return {
+        ok: false,
+        missingIds: [],
+        reason: `Duplicate integration contract entry for "${entry.id}"`,
+      };
+    }
     byId.set(entry.id, entry);
   }
 
@@ -155,6 +163,38 @@ export function extractFileLineCitations(text: string): readonly FileLineCitatio
   return citations;
 }
 
+function buildBasenameIndex(rootResolved: string): Map<string, string[]> {
+  const index = new Map<string, string[]>();
+  const skipDirs = new Set(['.git', 'node_modules', '.stryker-tmp']);
+  const stack: string[] = [rootResolved];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        if (!skipDirs.has(ent.name)) {
+          stack.push(path.join(dir, ent.name));
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const fullPath = path.join(dir, ent.name);
+      const list = index.get(ent.name);
+      if (list) {
+        list.push(fullPath);
+      } else {
+        index.set(ent.name, [fullPath]);
+      }
+    }
+  }
+  return index;
+}
+
 /**
  * Verify every cited `file:line` exists inside `repoRoot` and `1 <= line <= fileLineCount`.
  * Content relevance is spot-checked by Muse at the completion gate.
@@ -166,21 +206,38 @@ export function verifyFileLineCitations(
   const rootResolved = path.resolve(repoRoot);
   const verified: FileLineCitation[] = [];
   const failures: string[] = [];
+  let basenameIndex: Map<string, string[]> | null = null;
 
   for (const c of citations) {
     if (!Number.isInteger(c.line) || c.line < 1) {
       failures.push(`${c.raw}: invalid line number ${c.line}`);
       continue;
     }
-    const candidate = path.resolve(rootResolved, c.filePath);
+    let candidate = path.resolve(rootResolved, c.filePath);
     const rel = path.relative(rootResolved, candidate);
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
       failures.push(`${c.raw}: path escapes repoRoot`);
       continue;
     }
     if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
-      failures.push(`${c.raw}: file does not exist`);
-      continue;
+      if (!c.filePath.includes('/')) {
+        if (!basenameIndex) {
+          basenameIndex = buildBasenameIndex(rootResolved);
+        }
+        const matches = basenameIndex.get(c.filePath) ?? [];
+        if (matches.length === 1) {
+          candidate = matches[0];
+        } else if (matches.length > 1) {
+          failures.push(`${c.raw}: ambiguous basename (${matches.length} matches)`);
+          continue;
+        } else {
+          failures.push(`${c.raw}: file does not exist`);
+          continue;
+        }
+      } else {
+        failures.push(`${c.raw}: file does not exist`);
+        continue;
+      }
     }
     const content = fs.readFileSync(candidate, 'utf8');
     const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
@@ -221,11 +278,27 @@ export async function runIntegrationCheckLane(opts: {
 
   const agentPrompt = fs.readFileSync(agentPath, 'utf8');
   const contractRaw = fs.readFileSync(contractPath, 'utf8');
+  const contractIds: string[] = [];
+  try {
+    const parsedContract = JSON.parse(contractRaw) as { entries?: unknown };
+    if (Array.isArray(parsedContract.entries)) {
+      for (const item of parsedContract.entries) {
+        if (item && typeof item === 'object' && 'id' in item) {
+          const rawId = (item as { id?: unknown }).id;
+          if (typeof rawId === 'string' && rawId.trim().length > 0) {
+            contractIds.push(rawId.trim());
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore malformed contract JSON here; handled below if needed
+  }
   const prompt = [
     agentPrompt,
     '',
     '## Integration Contract (`.planning/INTEGRATION-CONTRACT.json`)',
-    'Verify each contract entry end-to-end and cite real `file:line` evidence for every claim (use single-line `path/to/file.ext:123` format).',
+    'Verify EVERY contract entry end-to-end, explicitly mention each contract entry ID, and cite real `file:line` evidence using full repo-relative paths (single-line `path/to/file.ext:123` format, not bare filenames).',
     'Note: `.planning/` is gitignored, so glob/grep tools will skip it; read `.planning/*` files directly by path if needed, and do not mark `.planning/` files as missing based on glob/grep.',
     'End with `VERDICT: PASS` or `VERDICT: FAIL`.',
     '',
@@ -248,12 +321,20 @@ export async function runIntegrationCheckLane(opts: {
   const hasPass = /(?:^|\n)\s*(?:VERDICT:\s*PASS|##\s*Result\s*\n\s*PASSED)\b/i.test(stdout);
   const hasFail = /(?:^|\n)\s*(?:VERDICT:\s*FAIL|##\s*Result\s*\n\s*FAILED)\b/i.test(stdout);
 
+  const missingContractIds = contractIds.filter((id) => {
+    const idRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(id)}(?![A-Za-z0-9_-])`);
+    return !idRe.test(stdout);
+  });
+
   const failures = [...citationCheck.failures];
   if (res.status !== 0) {
     failures.push(`Integration checker exited with code ${String(res.status)}`);
   }
   if (citations.length === 0) {
     failures.push('Integration checker produced zero file:line citations');
+  }
+  if (missingContractIds.length > 0) {
+    failures.push(`Integration checker omitted contract entries: ${missingContractIds.join(', ')}`);
   }
   if (!hasPass || hasFail) {
     failures.push('Integration checker did not produce an explicit VERDICT: PASS without FAIL');

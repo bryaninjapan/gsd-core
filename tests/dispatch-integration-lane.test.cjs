@@ -55,6 +55,36 @@ test('GATE-04: buildIntegrationContract enforces 1:1 mapping against non-deferre
     assert.equal(partial.ok, false);
     assert.deepEqual(partial.missingIds, ['GATE-02']);
 
+    // Duplicate entry.id -> fails closed (no silent overwrite)
+    const dupRes = buildIntegrationContract({
+      repoRoot: dir,
+      entries: [
+        {
+          id: 'GATE-01',
+          from: 'stryker',
+          to: 'ci',
+          contract: 'break >= 80',
+          evidence: 'stryker.dispatch.config.mjs:1',
+        },
+        {
+          id: 'GATE-01',
+          from: 'stryker2',
+          to: 'ci2',
+          contract: 'break >= 80',
+          evidence: 'stryker.dispatch.config.mjs:2',
+        },
+        {
+          id: 'GATE-02',
+          from: 'cal',
+          to: 'lane',
+          contract: 'pass calibration',
+          evidence: 'src/dispatch/calibration.cts:1',
+        },
+      ],
+    });
+    assert.equal(dupRes.ok, false);
+    assert.match(dupRes.reason, /Duplicate integration contract entry for "GATE-01"/);
+
     // Complete 1:1 mapping -> succeeds and writes INTEGRATION-CONTRACT.json
     const complete = buildIntegrationContract({
       repoRoot: dir,
@@ -157,12 +187,48 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
     assert.equal(passRes.verdict, 'PASS');
     assert.equal(passRes.verifiedCitations.length, 1);
 
-    // 4) Path traversal check & line-range citation extraction
+    // 3b) Omitting a contract entry ID despite valid citation + VERDICT: PASS -> FAIL
+    const multiContractPath = path.join(dir, '.planning', 'MULTI-CONTRACT.json');
+    fs.writeFileSync(
+      multiContractPath,
+      JSON.stringify({
+        entries: [
+          { id: 'GATE-04', from: 'a', to: 'b', contract: 'c', evidence: 'src/real.cts:1' },
+          { id: 'DEBT-01', from: 'x', to: 'y', contract: 'z', evidence: 'src/real.cts:2' },
+        ],
+      }),
+      'utf8',
+    );
+    const partialCoverageRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: multiContractPath,
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: 'WIRED: GATE-04 verified at src/real.cts:2\nVERDICT: PASS\n',
+        stderr: '',
+      }),
+    });
+    assert.equal(partialCoverageRes.ok, false);
+    assert.equal(partialCoverageRes.verdict, 'FAIL');
+    assert.match(partialCoverageRes.failures.join('\n'), /omitted contract entries: DEBT-01/);
+
+    // 4) Path traversal check, line-range citation, and unique vs ambiguous basename resolution
     const rangeCitations = extractFileLineCitations('Checked src/real.cts:1-2.');
     assert.deepEqual(
       rangeCitations.map((c) => c.raw),
       ['src/real.cts:1'],
     );
+    const uniqueBasename = verifyFileLineCitations(dir, extractFileLineCitations('Checked real.cts:2'));
+    assert.equal(uniqueBasename.ok, true);
+    assert.equal(uniqueBasename.verified.length, 1);
+
+    fs.mkdirSync(path.join(dir, 'other'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'other', 'real.cts'), 'line1\nline2\n', 'utf8');
+    const ambiguousBasename = verifyFileLineCitations(dir, extractFileLineCitations('Checked real.cts:2'));
+    assert.equal(ambiguousBasename.ok, false);
+    assert.match(ambiguousBasename.failures[0], /ambiguous basename \(2 matches\)/);
+
     const traversal = verifyFileLineCitations(dir, extractFileLineCitations('../secret.txt:1'));
     assert.equal(traversal.ok, false);
     assert.match(traversal.failures[0], /escapes repoRoot/);
