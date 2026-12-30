@@ -909,9 +909,11 @@ describe('dispatch-lane mutation hardening round 1 (pure logic)', () => {
     assert.ok(checkPrompt.includes('# Dispatch Role: check'));
     assert.ok(checkPrompt.includes('Files in scope: .planning/phases/05-lane/05-01-PLAN.md'));
     assert.ok(checkPrompt.includes('Allowed paths: NONE (read-only role)'));
-    assert.ok(checkPrompt.includes('## Required Output Format\nEmit either structured `## Issues`'));
-    assert.ok(checkPrompt.includes('bare standalone line `VERDICT: PASS`'));
-    assert.ok(checkPrompt.includes('do NOT wrap the verdict line in Markdown bold'));
+    assert.ok(
+      checkPrompt.includes(
+        '## Required Output Format\nEmit either structured `## Issues` YAML items (`severity: BLOCKER|WARNING|INFO`, `plan`, `task`, `required_property`, `description`) followed by bare `VERDICT: FAIL`, or end with a bare standalone line `VERDICT: PASS` (do NOT wrap the verdict line in Markdown bold `**`).',
+      ),
+    );
     assert.equal(checkPrompt.includes('## Open Findings'), false);
     assert.equal(checkPrompt.includes('## Strict Zero-Warning Rule'), false);
     assert.equal(checkPrompt.includes('## Additional Instructions'), false);
@@ -926,7 +928,11 @@ describe('dispatch-lane mutation hardening round 1 (pure logic)', () => {
       extraInstructions: 'Check edge cases',
     });
     assert.ok(crWithFindings.includes('Files in scope: src/app.ts, src/other.ts'));
-    assert.ok(crWithFindings.includes('Emit either `### CR|BL|WR|IN-NN: <title>`'));
+    assert.ok(
+      crWithFindings.includes(
+        '## Required Output Format\nEmit either `### CR|BL|WR|IN-NN: <title>` findings with `file:line` citations followed by bare `VERDICT: FAIL`, or end with a bare standalone line `VERDICT: PASS` (do NOT wrap the verdict line in Markdown bold `**`).',
+      ),
+    );
     assert.ok(crWithFindings.includes('- [critical] CR-1: bug1 (src/app.ts:42)'));
     assert.ok(crWithFindings.includes('- [warning] WR-1: bug2 (src/other.ts:1)'));
     assert.ok(crWithFindings.includes('- [info] IN-1: nit3\n'));
@@ -2164,32 +2170,108 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
       hasBinaryOverride: () => true,
     });
     assert.equal(missingCal.ok, false);
+    assert.equal(missingCal.verifySkipped, false);
+    assert.equal(missingCal.state.mode, 'plan-check');
+    assert.equal(missingCal.state.zeroWarning, false);
+    assert.equal(missingCal.state.autoMode, false);
     assert.match(missingCal.error, /Missing calibration record/);
 
-    // 3) Re-seed calibration; --force writes force_run + converged to DISPATCH-LOGBOOK.jsonl
+    // 2b) Re-seed calibration; corrupt logbook tail -> fail-closed pre-flight
     seedCalibrationRecord(tmpDir, 'nararouter/gpt-6-luna-free');
+    const lbPath = path.join(phaseDir, LOGBOOK_FILENAME);
+    fs.writeFileSync(lbPath, '{"half":true', 'utf8');
+    const badTail = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+    });
+    assert.equal(badTail.ok, false);
+    assert.equal(badTail.verifySkipped, false);
+    assert.equal(badTail.state.mode, 'plan-check');
+    assert.match(badTail.error, /missing trailing newline/);
+    fs.unlinkSync(lbPath);
+
+    // 3) --force with whitespace forceReason -> defaults to 'manual-force-cli'; converged & logbook assertions
     const forceRes = await runDispatchLoopController({
       repoRoot: tmpDir,
       phaseDir,
       mode: 'plan-check',
       force: true,
-      forceReason: 'gate03-audit',
+      forceReason: '   ',
       isolationOverride: () => ({ ok: true, mode: 'none' }),
       hasBinaryOverride: () => true,
       asyncSpawn: async () => ({
         status: 0,
-        stdout: `${JSON.stringify({ type: 'text', part: { text: '## Result\nPASSED\n' } })}\n`,
+        stdout: `${JSON.stringify({ type: 'text', part: { text: 'VERDICT: PASS\n' } })}\n`,
         stderr: '',
         idleTimedOut: false,
       }),
     });
     assert.equal(forceRes.ok, true);
-    const lbPath = path.join(phaseDir, LOGBOOK_FILENAME);
     assert.equal(fs.existsSync(lbPath), true);
+    const { splitLines } = require('../gsd-core/bin/lib/text-lines.cjs');
+    const lbLines = splitLines(fs.readFileSync(lbPath, 'utf8').trim()).map((l) => JSON.parse(l));
+    assert.equal(lbLines.length, 2);
+    assert.equal(lbLines[0].event, 'force_run');
+    assert.equal(lbLines[0].phase, path.basename(phaseDir));
+    assert.equal(lbLines[0].mode, 'plan-check');
+    assert.equal(lbLines[0].state, 'IDLE');
+    assert.equal(lbLines[0].forced, true);
+    assert.equal(lbLines[0].reason, 'manual-force-cli');
+    assert.equal(lbLines[1].event, 'converged');
+    assert.equal(lbLines[1].phase, path.basename(phaseDir));
+    assert.equal(lbLines[1].mode, 'plan-check');
+    assert.equal(lbLines[1].state, 'CONVERGED');
+    assert.equal(typeof lbLines[1].stateSeq, 'number');
+    assert.equal(lbLines[1].reason, undefined);
+
     const agg = aggregateForceLogbookEntries(path.join(tmpDir, '.planning', 'phases'));
     assert.equal(agg.ok, true);
     assert.equal(agg.entries.length, 1);
-    assert.equal(agg.entries[0].entry.reason, 'gate03-audit');
+    assert.equal(agg.entries[0].entry.reason, 'manual-force-cli');
+
+    // 3b) Non-converged round_complete & escalated logbook events
+    const lbEscDir = path.join(tmpDir, '.planning', 'phases', '05-lb-esc');
+    fs.mkdirSync(lbEscDir, { recursive: true });
+    fs.writeFileSync(path.join(lbEscDir, '05-01-PLAN.md'), '# Plan\n\n### Task 1: task-1\npersistence\n');
+    const escRes = await runDispatchLoopController({
+      repoRoot: tmpDir,
+      phaseDir: lbEscDir,
+      mode: 'plan-check',
+      isolationOverride: () => ({ ok: true, mode: 'none' }),
+      hasBinaryOverride: () => true,
+      asyncSpawn: async (bin, argv) => {
+        const isCheck = Array.isArray(argv) && argv.includes('plan');
+        const text = isCheck
+          ? [
+              '## Issues',
+              '- severity: BLOCKER',
+              '  plan: 05-01',
+              '  task: task-1',
+              '  required_property: persistence',
+              '  description: unresolved blocker',
+              'VERDICT: FAIL',
+            ].join('\n')
+          : 'revised';
+        return {
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        };
+      },
+    });
+    assert.equal(escRes.ok, false, escRes.error || escRes.state?.escalationReason);
+    assert.equal(escRes.state.state, 'ESCALATED');
+    const escLines = splitLines(fs.readFileSync(path.join(lbEscDir, LOGBOOK_FILENAME), 'utf8').trim()).map((l) =>
+      JSON.parse(l),
+    );
+    assert.ok(escLines.some((e) => e.event === 'round_complete' && e.state === 'REVISING'));
+    assert.equal(escLines.at(-1).event, 'escalated');
+    assert.equal(escLines.at(-1).state, 'ESCALATED');
+    assert.ok(typeof escLines.at(-1).reason === 'string' && escLines.at(-1).reason.length > 0);
 
     // 4) Worker modifying DISPATCH-LOGBOOK.jsonl triggers ESCALATED & restores logbook
     const beforeLb = fs.readFileSync(lbPath, 'utf8');
