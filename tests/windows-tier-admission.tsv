@@ -110,6 +110,9 @@ tests/custom-phase-readers.test.cjs	baseline (#6551)
 tests/debug-session-management.test.cjs	baseline (#6551)
 tests/defaults-json-fallback.test.cjs	baseline (#6551)
 tests/diagnose-windows-spawn-watcher.test.cjs	baseline (#6551)
+tests/dispatch-integration-lane.test.cjs	#dispatch: uses process.platform win32 junction/symlink fallback
+tests/dispatch-lane.test.cjs	#dispatch: tests process-tree kill and win32 platform branches
+tests/dispatch-verify.test.cjs	#dispatch: tests git status/diff path handling across platforms
 tests/doc-bash-span-run-bash.test.cjs	#7179: runBash spawns bash through the seam's Git Bash resolution, which only a real win32 lane exercises
 tests/drift-detection.test.cjs	baseline (#6551)
 tests/drift-whole-change-set.test.cjs	baseline (#6551)

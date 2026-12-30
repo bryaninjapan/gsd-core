@@ -100,7 +100,10 @@ tests/custom-phase-review-round7.test.cjs	baseline (#6551)
 tests/decisions.test.cjs	#5798: canonical-tmpdir routes it to the real macOS tier
 tests/default-flip-documentation-lint.test.cjs	baseline (#6551)
 tests/deferred-items-table-rows.process.test.cjs	#7420: joins the tier: runs the shipped milestone-close block in bash and zsh with the system jq
+tests/dispatch-contract.test.cjs	#dispatch: tests cross-platform path containment and citation bounds
+tests/dispatch-integration-lane.test.cjs	#dispatch: tests real symlink containment via fs.realpathSync on POSIX
 tests/dispatch-isolation-derived-executor.test.cjs	baseline (#6551)
+tests/dispatch-verify.test.cjs	#dispatch: tests git snapshot and path containment across platforms
 tests/docs-update.test.cjs	baseline (#6551)
 tests/drift-whole-change-set.test.cjs	baseline (#6551)
 tests/effort-local-install.test.cjs	#5798: canonical-tmpdir routes it to the real macOS tier

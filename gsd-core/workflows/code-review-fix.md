@@ -77,7 +77,8 @@ done
 **Code review config gate (before dispatch-loop, fail-closed):**
 ```bash
 : "${GSD_WS?}"
-CODE_REVIEW_ENABLED=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "ERROR: failed to read workflow.code_review" >&2; exit 1; }
+CODE_REVIEW_ENABLED=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "true")
+CODE_REVIEW_ENABLED="${CODE_REVIEW_ENABLED:-true}"
 case "$CODE_REVIEW_ENABLED" in true|false) ;; *) echo "ERROR: malformed workflow.code_review=${CODE_REVIEW_ENABLED}" >&2; exit 1 ;; esac
 ```
 If `CODE_REVIEW_ENABLED` is `"false"`, skip code review fix (`Code review fix skipped (code-review capability inactive)`) and exit workflow before dispatching.
@@ -122,7 +123,8 @@ Check if code review is active via `workflow.code_review` (the capability's on/o
 
 ```bash
 : "${GSD_WS?}"
-CODE_REVIEW_ENABLED=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "ERROR: failed to read workflow.code_review" >&2; exit 1; }
+CODE_REVIEW_ENABLED=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "true")
+CODE_REVIEW_ENABLED="${CODE_REVIEW_ENABLED:-true}"
 case "$CODE_REVIEW_ENABLED" in true|false) ;; *) echo "ERROR: malformed workflow.code_review=${CODE_REVIEW_ENABLED}" >&2; exit 1 ;; esac
 ```
 

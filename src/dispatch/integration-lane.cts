@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { AsyncSpawnFn } from './lane.cjs';
 import { readOnlyGitEnv } from '../read-only-git-env.cjs';
 import { escapeRegex } from '../pattern.cjs';
+import { tryWithinRootLexical } from '../security.cjs';
 
 export const INTEGRATION_CONTRACT_FILENAME = 'INTEGRATION-CONTRACT.json';
 export const INTEGRATION_CHECK_FILENAME = 'INTEGRATION-CHECK.md';
@@ -224,12 +225,12 @@ export function verifyFileLineCitations(
       failures.push(`${c.raw}: invalid line number ${c.line}`);
       continue;
     }
-    let candidate = path.resolve(rootResolved, c.filePath);
-    const rel = path.relative(rootResolved, candidate);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    const lexicalCandidate = tryWithinRootLexical(c.filePath, rootResolved);
+    if (!lexicalCandidate) {
       failures.push(`${c.raw}: path escapes repoRoot`);
       continue;
     }
+    let candidate: string = lexicalCandidate;
     if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
       if (!c.filePath.includes('/')) {
         if (!basenameIndex) {
@@ -251,8 +252,7 @@ export function verifyFileLineCitations(
       }
     }
     const candidateReal = fs.realpathSync(candidate);
-    const realRel = path.relative(rootReal, candidateReal);
-    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    if (!tryWithinRootLexical(candidateReal, rootReal)) {
       failures.push(`${c.raw}: symlink escapes repoRoot`);
       continue;
     }
@@ -266,6 +266,40 @@ export function verifyFileLineCitations(
   }
 
   return { ok: failures.length === 0, verified, failures };
+}
+
+function writeIntegrationCheckReport(opts: {
+  readonly outPath: string;
+  readonly verdict: 'PASS' | 'FAIL';
+  readonly model: string;
+  readonly contractRel: string;
+  readonly verifiedCount: number;
+  readonly failures: readonly string[];
+  readonly stdout?: string;
+  readonly stderrTail?: string;
+}): void {
+  fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
+  const report = [
+    '# Integration Check Report',
+    '',
+    `- **Verdict**: ${opts.verdict}`,
+    `- **Model**: ${opts.model}`,
+    `- **Contract**: ${opts.contractRel}`,
+    `- **Verified \`file:line\` citations**: ${opts.verifiedCount}`,
+    `- **Note**: Existence and line-range verified mechanically; content relevance spot-checked by Muse.`,
+    '',
+    ...(opts.failures.length > 0
+      ? ['## Failures', ...opts.failures.map((f) => `- ${f}`), '']
+      : []),
+    ...(opts.verdict === 'FAIL' && (opts.stderrTail?.length ?? 0) > 0
+      ? ['## Checker Stderr (tail)', '', '```text', opts.stderrTail as string, '```', '']
+      : []),
+    '## Checker Output',
+    '',
+    (opts.stdout ?? '').trim(),
+    '',
+  ].join('\n');
+  fs.writeFileSync(opts.outPath, report, 'utf8');
 }
 
 export async function runIntegrationCheckLane(opts: {
@@ -289,64 +323,76 @@ export async function runIntegrationCheckLane(opts: {
   }
   const contractPath =
     opts.contractPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CONTRACT_FILENAME);
+  const outPath = opts.outputPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CHECK_FILENAME);
+  const contractRel = path.relative(opts.repoRoot, contractPath).replace(/\\/g, '/');
+
+  const failClosedPreSpawn = (reason: string) => {
+    const failures = [reason];
+    writeIntegrationCheckReport({
+      outPath,
+      verdict: 'FAIL',
+      model: opts.model,
+      contractRel,
+      verifiedCount: 0,
+      failures,
+    });
+    return {
+      ok: false as const,
+      verdict: 'FAIL' as const,
+      outputPath: outPath,
+      verifiedCitations: [] as readonly FileLineCitation[],
+      failures,
+    };
+  };
+
   if (!fs.existsSync(contractPath)) {
-    throw new Error(`Missing integration contract at ${contractPath}; run buildIntegrationContract first`);
+    return failClosedPreSpawn(`Missing integration contract at ${contractPath}; run buildIntegrationContract first`);
   }
 
   const agentPrompt = fs.readFileSync(agentPath, 'utf8');
-  const outPath = opts.outputPath ?? path.join(opts.repoRoot, '.planning', INTEGRATION_CHECK_FILENAME);
   let contractRaw: string;
   try {
     contractRaw = fs.readFileSync(contractPath, 'utf8');
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      verdict: 'FAIL',
-      outputPath: outPath,
-      verifiedCitations: [],
-      failures: [`Failed to read integration contract at ${contractPath}: ${detail}`],
-    };
+    return failClosedPreSpawn(`Failed to read integration contract at ${contractPath}: ${detail}`);
   }
   const contractIds: string[] = [];
+  const seenContractIds = new Set<string>();
   let parsedContract: { entries?: unknown };
   try {
     parsedContract = JSON.parse(contractRaw) as { entries?: unknown };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      verdict: 'FAIL',
-      outputPath: outPath,
-      verifiedCitations: [],
-      failures: [`Malformed integration contract JSON at ${contractPath}: ${detail}`],
-    };
+    return failClosedPreSpawn(`Malformed integration contract JSON at ${contractPath}: ${detail}`);
   }
   if (!parsedContract || typeof parsedContract !== 'object' || !Array.isArray(parsedContract.entries)) {
-    return {
-      ok: false,
-      verdict: 'FAIL',
-      outputPath: outPath,
-      verifiedCitations: [],
-      failures: [`Invalid integration contract at ${contractPath}: "entries" must be a non-empty array`],
-    };
+    return failClosedPreSpawn(`Invalid integration contract at ${contractPath}: "entries" must be a non-empty array`);
   }
   for (const item of parsedContract.entries) {
-    if (item && typeof item === 'object' && 'id' in item) {
-      const rawId = (item as { id?: unknown }).id;
-      if (typeof rawId === 'string' && rawId.trim().length > 0) {
-        contractIds.push(rawId.trim());
+    if (!item || typeof item !== 'object') {
+      return failClosedPreSpawn(`Invalid integration contract entry at ${contractPath}: entry must be an object`);
+    }
+    const rec = item as Record<string, unknown>;
+    const requiredFields = ['id', 'from', 'to', 'contract', 'evidence'] as const;
+    for (const field of requiredFields) {
+      const val = rec[field];
+      if (typeof val !== 'string' || val.trim().length === 0) {
+        const label = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '<unknown>';
+        return failClosedPreSpawn(
+          `Incomplete integration contract entry "${label}" at ${contractPath}: missing non-empty "${field}"`,
+        );
       }
     }
+    const id = (rec.id as string).trim();
+    if (seenContractIds.has(id)) {
+      return failClosedPreSpawn(`Duplicate integration contract entry "${id}" at ${contractPath}`);
+    }
+    seenContractIds.add(id);
+    contractIds.push(id);
   }
   if (contractIds.length === 0) {
-    return {
-      ok: false,
-      verdict: 'FAIL',
-      outputPath: outPath,
-      verifiedCitations: [],
-      failures: [`Empty integration contract at ${contractPath}: no valid entry IDs found`],
-    };
+    return failClosedPreSpawn(`Empty integration contract at ${contractPath}: no valid entry IDs found`);
   }
   const prompt = [
     agentPrompt,
@@ -401,31 +447,17 @@ export async function runIntegrationCheckLane(opts: {
   }
 
   const verdict: 'PASS' | 'FAIL' = failures.length === 0 ? 'PASS' : 'FAIL';
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-
   const stderrTail = (res.stderr ?? '').trim().slice(-2000);
-  const report = [
-    '# Integration Check Report',
-    '',
-    `- **Verdict**: ${verdict}`,
-    `- **Model**: ${opts.model}`,
-    `- **Contract**: ${path.relative(opts.repoRoot, contractPath).replace(/\\/g, '/')}`,
-    `- **Verified \`file:line\` citations**: ${citationCheck.verified.length}`,
-    `- **Note**: Existence and line-range verified mechanically; content relevance spot-checked by Muse.`,
-    '',
-    ...(failures.length > 0
-      ? ['## Failures', ...failures.map((f) => `- ${f}`), '']
-      : []),
-    ...(verdict === 'FAIL' && stderrTail.length > 0
-      ? ['## Checker Stderr (tail)', '', '```text', stderrTail, '```', '']
-      : []),
-    '## Checker Output',
-    '',
-    stdout.trim(),
-    '',
-  ].join('\n');
-
-  fs.writeFileSync(outPath, report, 'utf8');
+  writeIntegrationCheckReport({
+    outPath,
+    verdict,
+    model: opts.model,
+    contractRel,
+    verifiedCount: citationCheck.verified.length,
+    failures,
+    stdout,
+    stderrTail,
+  });
 
   return {
     ok: verdict === 'PASS',

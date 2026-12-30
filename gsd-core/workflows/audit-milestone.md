@@ -106,9 +106,9 @@ From each phase's VERIFICATION.md, when it has one, extract:
 
 ## 3. Spawn Integration Checker & Audit Dispatch Logbooks
 
-Run `dispatch-loop logbook-audit --json` (if `{planning_root}/phases/*/DISPATCH-LOGBOOK.jsonl` exists) to aggregate all `--force` override entries across phases and surface any torn/corrupt logbook tails before milestone sign-off.
+Invoke `gsd-tools.cjs` via `gsd_run` (always guarding `: "${GSD_WS?}"` and forwarding `${GSD_WS:+--ws=${GSD_WS##* }}`) to run `dispatch-loop logbook-audit --json` (if `{planning_root}/phases/*/DISPATCH-LOGBOOK.jsonl` exists) and surface any torn/corrupt logbook tails before milestone sign-off.
 
-When `workflow.dispatch_loop.enabled` is `true` (or `{planning_root}/INTEGRATION-CONTRACT.json` exists), first generate/refresh `{planning_root}/INTEGRATION-CONTRACT.json` from `REQUIREMENTS.md` via `dispatch-loop integration-contract --entries <relPath>`, then run `dispatch-loop integration-check --model "<model>"` to produce `{planning_root}/INTEGRATION-CHECK.md` with mechanically verified `file:line` citations before finalizing the milestone audit.
+When `workflow.dispatch_loop.enabled` is `true` (or `{planning_root}/INTEGRATION-CONTRACT.json` exists), first generate/refresh `{planning_root}/INTEGRATION-CONTRACT.json` from `REQUIREMENTS.md` via `gsd_run` (`dispatch-loop integration-contract --entries <relPath>` with `${GSD_WS:+--ws=${GSD_WS##* }}`), then run `dispatch-loop integration-check --model "<model>"` (with `${GSD_WS:+--ws=${GSD_WS##* }}`) to produce `{planning_root}/INTEGRATION-CHECK.md` with mechanically verified `file:line` citations before finalizing the milestone audit.
 
 With phase context collected:
 

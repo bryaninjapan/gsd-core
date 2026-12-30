@@ -1081,18 +1081,18 @@ When the planner returns `## ⚠ Source Audit: Unplanned Items Found`, items fro
 
 ## 10. Spawn gsd-plan-checker Agent
 
-**Opt-in Dispatch Loop:** If `workflow.dispatch_loop.enabled` is `true`, follow `gsd-core/references/dispatch-loop-gate.md` (`--kind plan`) and skip the manual checker loop below.
+**Dispatch Loop:** If `workflow.dispatch_loop.enabled` is `true`, run `gsd-core/references/dispatch-loop-gate.md` (`DISPATCH_KIND=plan`, `AUTO_MODE=true` on `--auto`) & skip below.
 
-Run `gsd-core/workflows/plan-phase/steps/threat-id-check.md` § After planning before each checker spawn.
+Run `gsd-core/workflows/plan-phase/steps/threat-id-check.md` § After planning before spawning.
 
-Display banner:
+Banner:
 ```
 ### GSD ► VERIFYING PLANS
 
-◆ Spawning plan checker... (runs in a subagent — no output until it returns, ~1–5 min; expected, not a freeze)
+◆ Spawning plan checker... (~1–5 min; expected, not a freeze)
 ```
 
-**Verify-command probes (#2401, #3172).** Before spawning, read and execute `gsd-core/workflows/plan-phase/steps/verify-command-probes.md`: it sets `VERIFY_PATHS`, `VERIFY_PATHS_EXIT`, `FAILING_DIRECTIONS` and `FAILING_DIRECTIONS_EXIT` for the checker prompt; where it says to stop, stop.
+**Verify-command probes (#2401, #3172).** Execute `gsd-core/workflows/plan-phase/steps/verify-command-probes.md` (`VERIFY_PATHS*`, `FAILING_DIRECTIONS*`); stop if instructed.
 
 Checker prompt:
 

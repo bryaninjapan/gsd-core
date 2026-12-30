@@ -414,6 +414,68 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
     assert.equal(dirReadRes.verdict, 'FAIL');
     assert.equal(spawnCalledOnBad, false);
     assert.match(dirReadRes.failures[0], /Failed to read integration contract/);
+    assert.equal(fs.existsSync(dirReadRes.outputPath), true);
+
+    // Incomplete entry (missing required fields) & duplicate ID fail closed before spawn and write report
+    const incompleteEntryPath = path.join(dir, '.planning', 'INCOMPLETE-ENTRY.json');
+    fs.writeFileSync(
+      incompleteEntryPath,
+      JSON.stringify({ entries: [{ id: 'GATE-04' }] }),
+      'utf8',
+    );
+    const incompleteRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: incompleteEntryPath,
+      asyncSpawn: async () => {
+        spawnCalledOnBad = true;
+        return { status: 0, stdout: 'VERDICT: PASS\n', stderr: '' };
+      },
+    });
+    assert.equal(incompleteRes.ok, false);
+    assert.equal(incompleteRes.verdict, 'FAIL');
+    assert.equal(spawnCalledOnBad, false);
+    assert.match(incompleteRes.failures[0], /Incomplete integration contract entry/);
+
+    const dupEntryPath = path.join(dir, '.planning', 'DUP-ENTRY.json');
+    fs.writeFileSync(
+      dupEntryPath,
+      JSON.stringify({
+        entries: [
+          { id: 'GATE-04', from: 'a', to: 'b', contract: 'c', evidence: 'src/real.cts:1' },
+          { id: 'GATE-04', from: 'd', to: 'e', contract: 'f', evidence: 'src/real.cts:2' },
+        ],
+      }),
+      'utf8',
+    );
+    const dupLaneRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: dupEntryPath,
+      asyncSpawn: async () => {
+        spawnCalledOnBad = true;
+        return { status: 0, stdout: 'VERDICT: PASS\n', stderr: '' };
+      },
+    });
+    assert.equal(dupLaneRes.ok, false);
+    assert.equal(dupLaneRes.verdict, 'FAIL');
+    assert.equal(spawnCalledOnBad, false);
+    assert.match(dupLaneRes.failures[0], /Duplicate integration contract entry/);
+
+    const missingContractRes = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      contractPath: path.join(dir, '.planning', 'DOES-NOT-EXIST.json'),
+      asyncSpawn: async () => {
+        spawnCalledOnBad = true;
+        return { status: 0, stdout: 'VERDICT: PASS\n', stderr: '' };
+      },
+    });
+    assert.equal(missingContractRes.ok, false);
+    assert.equal(missingContractRes.verdict, 'FAIL');
+    assert.equal(spawnCalledOnBad, false);
+    assert.match(missingContractRes.failures[0], /Missing integration contract/);
+    assert.equal(fs.existsSync(missingContractRes.outputPath), true);
   } finally {
     cleanup(dir);
   }

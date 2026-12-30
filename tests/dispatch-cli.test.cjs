@@ -325,7 +325,7 @@ describe('dispatch-cli (WIRE-01)', () => {
       tmpDir,
     );
     assert.equal(intMissing.success, false);
-    assert.match(intMissing.error, /Missing integration contract/);
+    assert.match(intMissing.output + intMissing.error, /Missing integration contract/);
 
     // 5) audit-milestone.md wires logbook-audit, integration-contract, and integration-check
     const auditWf = fs.readFileSync(
