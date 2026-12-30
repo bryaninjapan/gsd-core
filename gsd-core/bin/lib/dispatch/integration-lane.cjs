@@ -256,9 +256,6 @@ function writeIntegrationCheckReport(opts) {
 }
 async function runIntegrationCheckLane(opts) {
     const agentPath = opts.agentPromptPath ?? node_path_1.default.join(opts.repoRoot, 'agents', 'gsd-integration-checker.md');
-    if (!node_fs_1.default.existsSync(agentPath)) {
-        throw new Error(`Missing integration checker agent prompt at ${agentPath}`);
-    }
     const contractPath = opts.contractPath ?? node_path_1.default.join(opts.repoRoot, '.planning', exports.INTEGRATION_CONTRACT_FILENAME);
     const outPath = opts.outputPath ?? node_path_1.default.join(opts.repoRoot, '.planning', exports.INTEGRATION_CHECK_FILENAME);
     const contractRel = node_path_1.default.relative(opts.repoRoot, contractPath).replace(/\\/g, '/');
@@ -280,6 +277,9 @@ async function runIntegrationCheckLane(opts) {
             failures,
         };
     };
+    if (!node_fs_1.default.existsSync(agentPath)) {
+        return failClosedPreSpawn(`Missing integration checker agent prompt at ${agentPath}`);
+    }
     if (!node_fs_1.default.existsSync(contractPath)) {
         return failClosedPreSpawn(`Missing integration contract at ${contractPath}; run buildIntegrationContract first`);
     }

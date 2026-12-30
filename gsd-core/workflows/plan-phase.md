@@ -1089,7 +1089,7 @@ Banner:
 ```
 ### GSD ► VERIFYING PLANS
 
-◆ Spawning plan checker... (~1–5 min; expected, not a freeze)
+◆ Spawning plan checker... (runs in a subagent)
 ```
 
 **Verify-command probes (#2401, #3172).** Execute `gsd-core/workflows/plan-phase/steps/verify-command-probes.md` (`VERIFY_PATHS*`, `FAILING_DIRECTIONS*`); stop if instructed.
