@@ -213,6 +213,55 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
     assert.equal(partialCoverageRes.verdict, 'FAIL');
     assert.match(partialCoverageRes.failures.join('\n'), /omitted contract entries: DEBT-01/);
 
+    // 3c) Markdown bold VERDICT variants, FAIL precedence, and inline prose non-match
+    for (const passLine of ['**VERDICT: PASS**', 'VERDICT: **PASS**', '**VERDICT:** PASS']) {
+      const boldPass = await runIntegrationCheckLane({
+        repoRoot: dir,
+        model: 'nararouter/gpt-6-luna-free',
+        asyncSpawn: async () => ({
+          status: 0,
+          stdout: `WIRED: GATE-04 verified at src/real.cts:2\n${passLine}\n`,
+          stderr: '',
+        }),
+      });
+      assert.equal(boldPass.ok, true, `Expected PASS for ${passLine}`);
+    }
+
+    for (const failLine of ['**VERDICT: FAIL**', 'VERDICT: **FAIL**', '**VERDICT:** FAIL']) {
+      const boldFail = await runIntegrationCheckLane({
+        repoRoot: dir,
+        model: 'nararouter/gpt-6-luna-free',
+        asyncSpawn: async () => ({
+          status: 0,
+          stdout: `WIRED: GATE-04 verified at src/real.cts:2\n${failLine}\n`,
+          stderr: '',
+        }),
+      });
+      assert.equal(boldFail.ok, false, `Expected FAIL for ${failLine}`);
+    }
+
+    const bothPassAndFail = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: 'WIRED: GATE-04 verified at src/real.cts:2\n**VERDICT: PASS**\n**VERDICT: FAIL**\n',
+        stderr: '',
+      }),
+    });
+    assert.equal(bothPassAndFail.ok, false);
+
+    const proseMention = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: 'WIRED: GATE-04 verified at src/real.cts:2\nThe previous report wrote VERDICT: PASS in prose.\n',
+        stderr: '',
+      }),
+    });
+    assert.equal(proseMention.ok, false);
+
     // 4) Path traversal check, line-range citation, and unique vs ambiguous basename resolution
     const rangeCitations = extractFileLineCitations('Checked src/real.cts:1-2.');
     assert.deepEqual(

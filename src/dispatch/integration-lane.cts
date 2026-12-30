@@ -318,8 +318,14 @@ export async function runIntegrationCheckLane(opts: {
   const citations = extractFileLineCitations(stdout);
   const citationCheck = verifyFileLineCitations(opts.repoRoot, citations);
 
-  const hasPass = /(?:^|\n)\s*(?:VERDICT:\s*PASS|##\s*Result\s*\n\s*PASSED)\b/i.test(stdout);
-  const hasFail = /(?:^|\n)\s*(?:VERDICT:\s*FAIL|##\s*Result\s*\n\s*FAILED)\b/i.test(stdout);
+  const hasPass =
+    /(?:^|\n)[ \t]*(?:\*{1,2})?VERDICT:(?:\*{1,2})?[ \t]*(?:\*{1,2})?PASS(?:\*{1,2})?[ \t]*(?:\r?\n|$)|(?:^|\n)[ \t]*##[ \t]*Result[ \t]*\r?\n[ \t]*PASSED\b/i.test(
+      stdout,
+    );
+  const hasFail =
+    /(?:^|\n)[ \t]*(?:\*{1,2})?VERDICT:(?:\*{1,2})?[ \t]*(?:\*{1,2})?FAIL(?:\*{1,2})?[ \t]*(?:\r?\n|$)|(?:^|\n)[ \t]*##[ \t]*Result[ \t]*\r?\n[ \t]*FAILED\b/i.test(
+      stdout,
+    );
 
   const missingContractIds = contractIds.filter((id) => {
     const idRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(id)}(?![A-Za-z0-9_-])`);
