@@ -910,6 +910,8 @@ describe('dispatch-lane mutation hardening round 1 (pure logic)', () => {
     assert.ok(checkPrompt.includes('Files in scope: .planning/phases/05-lane/05-01-PLAN.md'));
     assert.ok(checkPrompt.includes('Allowed paths: NONE (read-only role)'));
     assert.ok(checkPrompt.includes('## Required Output Format\nEmit either structured `## Issues`'));
+    assert.ok(checkPrompt.includes('bare standalone line `VERDICT: PASS`'));
+    assert.ok(checkPrompt.includes('do NOT wrap the verdict line in Markdown bold'));
     assert.equal(checkPrompt.includes('## Open Findings'), false);
     assert.equal(checkPrompt.includes('## Strict Zero-Warning Rule'), false);
     assert.equal(checkPrompt.includes('## Additional Instructions'), false);

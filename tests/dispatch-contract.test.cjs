@@ -2143,4 +2143,29 @@ describe('dispatch-contract mutation hardening round 5 (micro checklist 1-5)', (
     assert.equal(loaded.findings[0].driftDetected, false);
     assert.deepEqual(loaded.findings[0].driftFields, []);
   });
+
+  test('verdict parsing: bare & bold VERDICT PASS/FAIL variants, FAIL precedence, prose non-match, and fail-closed default', () => {
+    for (const mode of ['plan-check', 'code-review']) {
+      for (const passLine of ['VERDICT: PASS', '**VERDICT: PASS**', 'VERDICT: **PASS**', '**VERDICT:** PASS']) {
+        const res = parseCheckOutput(mode, `Summary complete.\n${passLine}\n`);
+        assert.equal(res.ok, true, `${mode} should accept ${passLine}`);
+        assert.equal(res.explicitPass, true);
+        assert.deepEqual(res.findings, []);
+      }
+
+      for (const failLine of ['VERDICT: FAIL', '**VERDICT: FAIL**', 'VERDICT: **FAIL**', '**VERDICT:** FAIL']) {
+        const res = parseCheckOutput(mode, `Summary complete.\n${failLine}\n`);
+        assert.equal(res.ok, false, `${mode} should reject ${failLine} when no findings`);
+      }
+
+      const both = parseCheckOutput(mode, 'VERDICT: PASS\n**VERDICT: FAIL**\n');
+      assert.equal(both.ok, false, `${mode}: FAIL must take precedence over PASS`);
+
+      const prose = parseCheckOutput(mode, 'The previous report wrote VERDICT: PASS in prose.\n');
+      assert.equal(prose.ok, false, `${mode}: inline prose VERDICT: PASS must not pass`);
+
+      const missing = parseCheckOutput(mode, 'Everything looks reasonable overall.');
+      assert.equal(missing.ok, false, `${mode}: missing verdict must fail-closed`);
+    }
+  });
 });

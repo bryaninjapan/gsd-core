@@ -473,9 +473,9 @@ function assembleRolePrompt(opts) {
         }
     }
     const outputContract = opts.role === 'check'
-        ? '## Required Output Format\nEmit either structured `## Issues` YAML items (`severity: BLOCKER|WARNING|INFO`, `plan`, `task`, `required_property`, `description`) or explicit:\n```\n## Result\nPASSED\n```'
+        ? '## Required Output Format\nEmit either structured `## Issues` YAML items (`severity: BLOCKER|WARNING|INFO`, `plan`, `task`, `required_property`, `description`) followed by bare `VERDICT: FAIL`, or end with a bare standalone line `VERDICT: PASS` (do NOT wrap the verdict line in Markdown bold `**`).'
         : opts.role === 'code-review'
-            ? '## Required Output Format\nEmit either `### CR|BL|WR|IN-NN: <title>` findings with `file:line` citations or explicit:\n```\n## Summary\nNo issues found.\n```'
+            ? '## Required Output Format\nEmit either `### CR|BL|WR|IN-NN: <title>` findings with `file:line` citations followed by bare `VERDICT: FAIL`, or end with a bare standalone line `VERDICT: PASS` (do NOT wrap the verdict line in Markdown bold `**`).'
             : '';
     const parts = [
         `# Dispatch Role: ${opts.role}`,

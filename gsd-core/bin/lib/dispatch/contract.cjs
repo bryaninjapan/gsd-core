@@ -767,7 +767,15 @@ function hasExplicitPassMarker(mode, rawText) {
         : /^(?:NO ISSUES(?: FOUND)?|0 ISSUES|CLEAN|PASSED|LGTM)\.?$/i;
     const statusMetaRe = /^status:\s*(?:passed|clean)\.?$/i;
     const headingRe = mode === 'plan-check' ? /^##\s*Result\s*$/i : /^##\s*Summary\s*$/i;
+    const verdictPassRe = /^(?:\*{1,2})?VERDICT:(?:\*{1,2})?[ \t]*(?:\*{1,2})?PASS(?:\*{1,2})?$/i;
+    const verdictFailRe = /^(?:\*{1,2})?VERDICT:(?:\*{1,2})?[ \t]*(?:\*{1,2})?FAIL(?:\*{1,2})?$/i;
+    if (lines.some((l) => verdictFailRe.test(l))) {
+        return false;
+    }
     for (let i = 0; i < lines.length; i += 1) {
+        if (verdictPassRe.test(lines[i])) {
+            return true;
+        }
         if (statusMetaRe.test(lines[i])) {
             const prevQuote = i > 0 && /^["'`]+$/.test(lines[i - 1]);
             const nextQuote = i + 1 < lines.length && /^["'`]+$/.test(lines[i + 1]);

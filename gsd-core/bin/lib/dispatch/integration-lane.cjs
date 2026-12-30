@@ -248,7 +248,7 @@ async function runIntegrationCheckLane(opts) {
         '## Integration Contract (`.planning/INTEGRATION-CONTRACT.json`)',
         'Verify EVERY contract entry end-to-end, explicitly mention each contract entry ID, and cite real `file:line` evidence using full repo-relative paths (single-line `path/to/file.ext:123` format, not bare filenames).',
         'Note: `.planning/` is gitignored, so glob/grep tools will skip it; read `.planning/*` files directly by path if needed, and do not mark `.planning/` files as missing based on glob/grep.',
-        'End with `VERDICT: PASS` or `VERDICT: FAIL`.',
+        'End with a bare standalone line `VERDICT: PASS` or `VERDICT: FAIL` (do NOT wrap the verdict line in Markdown bold `**`).',
         '',
         '```json',
         contractRaw,

@@ -213,8 +213,8 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
     assert.equal(partialCoverageRes.verdict, 'FAIL');
     assert.match(partialCoverageRes.failures.join('\n'), /omitted contract entries: DEBT-01/);
 
-    // 3c) Markdown bold VERDICT variants, FAIL precedence, and inline prose non-match
-    for (const passLine of ['**VERDICT: PASS**', 'VERDICT: **PASS**', '**VERDICT:** PASS']) {
+    // 3c) Bare & Markdown bold VERDICT variants, FAIL precedence, inline prose non-match, and missing verdict fail-closed
+    for (const passLine of ['VERDICT: PASS', '**VERDICT: PASS**', 'VERDICT: **PASS**', '**VERDICT:** PASS']) {
       const boldPass = await runIntegrationCheckLane({
         repoRoot: dir,
         model: 'nararouter/gpt-6-luna-free',
@@ -227,7 +227,7 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
       assert.equal(boldPass.ok, true, `Expected PASS for ${passLine}`);
     }
 
-    for (const failLine of ['**VERDICT: FAIL**', 'VERDICT: **FAIL**', '**VERDICT:** FAIL']) {
+    for (const failLine of ['VERDICT: FAIL', '**VERDICT: FAIL**', 'VERDICT: **FAIL**', '**VERDICT:** FAIL']) {
       const boldFail = await runIntegrationCheckLane({
         repoRoot: dir,
         model: 'nararouter/gpt-6-luna-free',
@@ -261,6 +261,18 @@ test('GATE-04: runIntegrationCheckLane verifies file:line existence and line bou
       }),
     });
     assert.equal(proseMention.ok, false);
+
+    const missingVerdict = await runIntegrationCheckLane({
+      repoRoot: dir,
+      model: 'nararouter/gpt-6-luna-free',
+      asyncSpawn: async () => ({
+        status: 0,
+        stdout: 'WIRED: GATE-04 verified at src/real.cts:2\nEverything looks fine.\n',
+        stderr: '',
+      }),
+    });
+    assert.equal(missingVerdict.ok, false);
+    assert.equal(missingVerdict.verdict, 'FAIL');
 
     // 4) Path traversal check, line-range citation, and unique vs ambiguous basename resolution
     const rangeCitations = extractFileLineCitations('Checked src/real.cts:1-2.');
