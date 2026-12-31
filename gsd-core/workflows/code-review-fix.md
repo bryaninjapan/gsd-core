@@ -74,22 +74,13 @@ for arg in "$@"; do
 done
 ```
 
-**Code review config gate (before dispatch-loop, fail-closed):**
+**Config gate (fail-closed):**
 ```bash
 : "${GSD_WS?}"
-if CODE_REVIEW_OUT=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>&1); then
-  CODE_REVIEW_ENABLED="$CODE_REVIEW_OUT"
-else
-  case "$CODE_REVIEW_OUT" in
-    *"not found"*|*"Not found"*) CODE_REVIEW_ENABLED="true" ;;
-    *) echo "ERROR: failed to read workflow.code_review: ${CODE_REVIEW_OUT}" >&2; exit 1 ;;
-  esac
-fi
-case "$CODE_REVIEW_ENABLED" in true|false) ;; *) echo "ERROR: malformed workflow.code_review=${CODE_REVIEW_ENABLED}" >&2; exit 1 ;; esac
+CR_OUT=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>&1) || { case "$CR_OUT" in *"not found"*|*"Not found"*) CR_OUT="true" ;; *) echo "ERROR: $CR_OUT" >&2; exit 1 ;; esac; }
+case "$CR_OUT" in true) ;; false) exit 0 ;; *) echo "ERROR: malformed workflow.code_review=$CR_OUT" >&2; exit 1 ;; esac
 ```
-If `CODE_REVIEW_ENABLED` is `"false"`, skip code review fix (`Code review fix skipped (code-review capability inactive)`) and exit workflow before dispatching.
-
-**Opt-in Dispatch Loop:** If `workflow.dispatch_loop.enabled` is `true`, follow `gsd-core/references/dispatch-loop-gate.md` (`DISPATCH_KIND=code`, `AUTO_MODE` forwarded) and exit workflow when done (`ESCALATED`/`CONFLICT` must NOT proceed). When `false`, continue below.
+**Dispatch Loop:** If `workflow.dispatch_loop.enabled` is `true`, run `gsd-core/references/dispatch-loop-gate.md` (`code`) and exit.
 
 Compute scope variable:
 
