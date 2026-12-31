@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { NormalizedFinding } from './contract.cjs';
 import { readOnlyGitEnv } from '../read-only-git-env.cjs';
 import { tryWithinRoot, PathAcceptance } from '../security.cjs';
-import { execGit, isSpawnTimeout, retryRenameSync, toComparablePathKey } from '../shell-command-projection.cjs';
+import { execGit, isSpawnTimeout, platformRestoreFileSync, retryRenameSync, toComparablePathKey } from '../shell-command-projection.cjs';
 
 export const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_FIXER_FILES = 5;
@@ -349,7 +349,7 @@ export function auditAndRestoreProtectedSnapshots(
       modifiedPaths.push(snap.relPath);
       if (snap.existed && snap.content !== null) {
         fs.mkdirSync(path.dirname(absPath), { recursive: true });
-        fs.writeFileSync(absPath, snap.content);
+        platformRestoreFileSync(absPath, snap.content);
       } else if (!snap.existed && existsNow) {
         fs.unlinkSync(absPath);
       }
@@ -834,7 +834,7 @@ export function restoreFromSnapshotDir(
         if (item.existed && item.buf !== null) {
           rollback.push({ targetPath: item.targetPath, existed: hadPrev, prevBuf });
           fs.mkdirSync(path.dirname(item.targetPath), { recursive: true });
-          fs.writeFileSync(item.targetPath, item.buf);
+          platformRestoreFileSync(item.targetPath, item.buf);
           restored.push(item.relPath);
         } else if (!item.existed && hadPrev) {
           rollback.push({ targetPath: item.targetPath, existed: true, prevBuf });
@@ -849,7 +849,7 @@ export function restoreFromSnapshotDir(
         try {
           if (rb.existed && rb.prevBuf !== null) {
             fs.mkdirSync(path.dirname(rb.targetPath), { recursive: true });
-            fs.writeFileSync(rb.targetPath, rb.prevBuf);
+            platformRestoreFileSync(rb.targetPath, rb.prevBuf);
           } else if (!rb.existed && fs.existsSync(rb.targetPath)) {
             fs.unlinkSync(rb.targetPath);
           }
