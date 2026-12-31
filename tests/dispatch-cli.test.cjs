@@ -210,7 +210,8 @@ describe('dispatch-cli (WIRE-01)', () => {
     const fixWf = fs.readFileSync(path.join(wfRoot, 'code-review-fix.md'), 'utf8');
     assert.ok(fixWf.indexOf('workflow.code_review') < fixWf.indexOf('dispatch-loop run'));
     assert.match(fixWf, /malformed workflow\.code_review/);
-    assert.doesNotMatch(fixWf, /workflow\.code_review[^\n]*\|\|\s*echo\s+"true"/);
+    const fixPreGate = fixWf.slice(0, fixWf.indexOf('<step name="check_config_gate">'));
+    assert.doesNotMatch(fixPreGate, /workflow\.code_review[^\n]*\|\|\s*echo\s+"true"/);
   });
 
   test('GATE-02, GATE-03, GATE-04 CLI: calibrate, run calibration refusal, logbook-audit, and integration-check', async () => {

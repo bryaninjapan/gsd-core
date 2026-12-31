@@ -1164,7 +1164,6 @@
         "kind": "value",
         "model": "value",
         "phase": "value",
-        "raw": "boolean",
         "requirements": "value",
         "resolution": "value",
         "slot": "value"

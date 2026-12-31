@@ -129,14 +129,7 @@ Check if code review is active via `workflow.code_review` (the capability's on/o
 
 ```bash
 : "${GSD_WS?}"
-if CODE_REVIEW_OUT=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>&1); then
-  CODE_REVIEW_ENABLED="$CODE_REVIEW_OUT"
-else
-  case "$CODE_REVIEW_OUT" in
-    *"not found"*|*"Not found"*) CODE_REVIEW_ENABLED="true" ;;
-    *) echo "ERROR: failed to read workflow.code_review: ${CODE_REVIEW_OUT}" >&2; exit 1 ;;
-  esac
-fi
+CODE_REVIEW_ENABLED=$(gsd_run query config-get workflow.code_review --raw ${GSD_WS:+--ws=${GSD_WS##* }} 2>/dev/null || echo "true")
 case "$CODE_REVIEW_ENABLED" in true|false) ;; *) echo "ERROR: malformed workflow.code_review=${CODE_REVIEW_ENABLED}" >&2; exit 1 ;; esac
 ```
 

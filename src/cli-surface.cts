@@ -296,7 +296,7 @@ const DECLARED_VERBS: Record<string, VerbSpec> = {
   'dispatch-loop': {
     positionals: 2,
     valueFlags: ['action', 'contract', 'entries', 'force-reason', 'kind', 'model', 'phase', 'requirements', 'resolution', 'slot'],
-    booleanFlags: ['auto', 'force', 'json', 'raw'],
+    booleanFlags: ['auto', 'force', 'json'],
   },
   'dispatch-should-flatten': { positionals: 1, booleanFlags: JSON_FLAG },
   // `--renew-held <ms>` carries a held answer's `decidedAt` (#4904). `plan` reads '' when bare,
