@@ -89,18 +89,7 @@ case "$CODE_REVIEW_ENABLED" in true|false) ;; *) echo "ERROR: malformed workflow
 ```
 If `CODE_REVIEW_ENABLED` is `"false"`, skip code review fix (`Code review fix skipped (code-review capability inactive)`) and exit workflow before dispatching.
 
-**Opt-in Deterministic Dispatch Loop (`workflow.dispatch_loop.enabled`):** Check `workflow.dispatch_loop.enabled` (fail-closed on config error or malformed non-boolean value):
-```bash
-: "${GSD_WS?}"; DISPATCH_LOOP=$(gsd_run query config-get workflow.dispatch_loop.enabled --raw ${GSD_WS:+--ws=${GSD_WS##* }}) || { echo "ERROR: failed to read workflow.dispatch_loop.enabled" >&2; exit 1; }
-case "$DISPATCH_LOOP" in true|false) ;; *) echo "ERROR: malformed workflow.dispatch_loop.enabled=${DISPATCH_LOOP}" >&2; exit 1 ;; esac
-```
-When `"true"`, normalize `PHASE_NUMBER` and execute (fail-closed if `dispatch-loop run` fails without producing `DISPATCH-STATE.json`):
-```bash
-PHASE_NUMBER="${PHASE_NUMBER:-${PHASE_ARG:-${PADDED_PHASE:-}}}"
-AUTO_FLAG=""; if [ "$AUTO_MODE" = "true" ]; then AUTO_FLAG="--auto"; fi
-: "${GSD_WS?}"; gsd_run dispatch-loop run --phase "${PHASE_NUMBER}" --kind code ${AUTO_FLAG} ${GSD_WS:+--ws=${GSD_WS##* }} || { [ -f "${PHASE_DIR}/DISPATCH-STATE.json" ] || { echo "ERROR: dispatch-loop run failed without DISPATCH-STATE.json" >&2; exit 1; }; }
-```
-Present the resulting `DISPATCH-STATE.json` summary (`CONVERGED` / `ESCALATED` / `CONFLICT`): only `CONVERGED` or `ESCALATED_PROCEEDED` may proceed; `ESCALATED` or `CONFLICT` must NOT proceed automatically and must be resolved via `dispatch-loop resolve`. **Exit the workflow immediately** (do not continue to the standard manual fixer flow below). When `"false"`, continue with the standard flow below.
+**Opt-in Dispatch Loop:** If `workflow.dispatch_loop.enabled` is `true`, follow `gsd-core/references/dispatch-loop-gate.md` (`DISPATCH_KIND=code`, `AUTO_MODE` forwarded) and exit workflow when done (`ESCALATED`/`CONFLICT` must NOT proceed). When `false`, continue below.
 
 Compute scope variable:
 

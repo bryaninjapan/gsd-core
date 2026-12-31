@@ -197,18 +197,18 @@ describe('dispatch-cli (WIRE-01)', () => {
     const refRoot = path.resolve(__dirname, '..', 'gsd-core', 'references');
     const planPhaseText = fs.readFileSync(path.join(wfRoot, 'plan-phase.md'), 'utf8');
     assert.match(planPhaseText, /gsd-core\/references\/dispatch-loop-gate\.md/);
+    const fixWf = fs.readFileSync(path.join(wfRoot, 'code-review-fix.md'), 'utf8');
+    assert.match(fixWf, /gsd-core\/references\/dispatch-loop-gate\.md/);
     const gateTexts = [
       fs.readFileSync(path.join(refRoot, 'dispatch-loop-gate.md'), 'utf8'),
       fs.readFileSync(path.join(wfRoot, 'code-review.md'), 'utf8'),
-      fs.readFileSync(path.join(wfRoot, 'code-review-fix.md'), 'utf8'),
     ];
     for (const wfText of gateTexts) {
       assert.match(wfText, /malformed workflow\.dispatch_loop\.enabled/);
       assert.match(wfText, /dispatch-loop run failed without DISPATCH-STATE\.json/);
       assert.match(wfText, /ESCALATED.*CONFLICT.*must NOT proceed|ESCALATED.*CONFLICT.*do NOT proceed/i);
     }
-    const fixWf = fs.readFileSync(path.join(wfRoot, 'code-review-fix.md'), 'utf8');
-    assert.ok(fixWf.indexOf('workflow.code_review') < fixWf.indexOf('dispatch-loop run'));
+    assert.ok(fixWf.indexOf('workflow.code_review') < fixWf.indexOf('dispatch-loop-gate.md'));
     assert.match(fixWf, /malformed workflow\.code_review/);
     const fixPreGate = fixWf.slice(0, fixWf.indexOf('<step name="check_config_gate">'));
     assert.doesNotMatch(fixPreGate, /workflow\.code_review[^\n]*\|\|\s*echo\s+"true"/);
