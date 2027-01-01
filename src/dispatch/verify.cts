@@ -300,6 +300,18 @@ function comparableRelPath(p: string): string {
   return toComparablePathKey(norm);
 }
 
+function restoreProtectedFile(targetPath: string, content: Buffer): void {
+  if (path.basename(targetPath) === 'STATE.md') {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- #5120: lazy load avoids circular import with state.cjs
+    const { withStateLock } = require('../state.cjs') as {
+      withStateLock: <T>(statePath: string, fn: () => T) => T;
+    };
+    withStateLock(targetPath, () => platformRestoreFileSync(targetPath, content));
+    return;
+  }
+  platformRestoreFileSync(targetPath, content);
+}
+
 /** Capture file-level sha256 + byte snapshots for repo-relative files (confined to `repoRoot`). */
 export function captureProtectedSnapshots(
   repoRoot: string,
@@ -349,7 +361,7 @@ export function auditAndRestoreProtectedSnapshots(
       modifiedPaths.push(snap.relPath);
       if (snap.existed && snap.content !== null) {
         fs.mkdirSync(path.dirname(absPath), { recursive: true });
-        platformRestoreFileSync(absPath, snap.content);
+        restoreProtectedFile(absPath, snap.content);
       } else if (!snap.existed && existsNow) {
         fs.unlinkSync(absPath);
       }
@@ -834,7 +846,7 @@ export function restoreFromSnapshotDir(
         if (item.existed && item.buf !== null) {
           rollback.push({ targetPath: item.targetPath, existed: hadPrev, prevBuf });
           fs.mkdirSync(path.dirname(item.targetPath), { recursive: true });
-          platformRestoreFileSync(item.targetPath, item.buf);
+          restoreProtectedFile(item.targetPath, item.buf);
           restored.push(item.relPath);
         } else if (!item.existed && hadPrev) {
           rollback.push({ targetPath: item.targetPath, existed: true, prevBuf });
@@ -849,7 +861,7 @@ export function restoreFromSnapshotDir(
         try {
           if (rb.existed && rb.prevBuf !== null) {
             fs.mkdirSync(path.dirname(rb.targetPath), { recursive: true });
-            platformRestoreFileSync(rb.targetPath, rb.prevBuf);
+            restoreProtectedFile(rb.targetPath, rb.prevBuf);
           } else if (!rb.existed && fs.existsSync(rb.targetPath)) {
             fs.unlinkSync(rb.targetPath);
           }
