@@ -1361,9 +1361,15 @@ describe('H: skills surface projection (#1596)', () => {
       t.skip(`this claude CLI did not emit a system init event with slash_commands (exit ${status})`);
       return;
     }
-    const mine = init.slash_commands.filter((name) => name.startsWith('gsd-core:'));
+    // Standalone engineering skills in skills/ that are not 1:1 mirrors of commands/gsd/*.md (e.g. Phase 7 MUT-03).
+    const STANDALONE_PLUGIN_SKILLS = new Set(['gsd-core:stryker-mutation-hardening']);
+    const mineAll = init.slash_commands.filter((name) => name.startsWith('gsd-core:'));
+    for (const standalone of STANDALONE_PLUGIN_SKILLS) {
+      assert.ok(mineAll.includes(standalone), `standalone plugin skill must be registered by loader: ${standalone}`);
+    }
+    const mine = mineAll.filter((name) => !STANDALONE_PLUGIN_SKILLS.has(name));
     const commandFiles = fs.readdirSync(path.resolve(ROOT, 'commands', 'gsd')).filter(f => f.endsWith('.md'));
-    assert.equal(new Set(mine).size, mine.length, 'no entry may be listed twice');
+    assert.equal(new Set(mineAll).size, mineAll.length, 'no entry may be listed twice');
     const nested = mine.filter((name) => name.startsWith('gsd-core:gsd:'));
     assert.deepEqual(nested, [], `commands/gsd/ must not register a gsd:<stem> command entry (default commands/ scan, #5504): ${nested.slice(0, 5).join(', ')}`);
     const bare = mine.filter((name) => !name.startsWith('gsd-core:gsd-'));
