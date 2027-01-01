@@ -2386,4 +2386,816 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
     assert.match(workerOut.guardViolation, /Protected planning files modified/);
     assert.equal(fs.readFileSync(lbPath, 'utf8'), beforeLb);
   });
+
+  test('MUT-02: lane.cjs re-exports, probeOpenCodeReadOnly, executeDispatchRole guards, and controller mismatch/force paths', async () => {
+    const os = require('node:os');
+    const lane = require('../gsd-core/bin/lib/dispatch/lane.cjs');
+    const lanePure = require('../gsd-core/bin/lib/dispatch/lane-pure.cjs');
+
+    // 1) Re-export getters & enumerability (kills L32-42 Object.defineProperty mutants)
+    const reExportKeys = [
+      'assembleRolePrompt',
+      'collectExtraProtectedPaths',
+      'collectPhasePlanFiles',
+      'DEFAULT_IDLE_POLL_MS',
+      'DEFAULT_IDLE_TIMEOUT_MS',
+      'DEFAULT_OPENCODE_TOTAL_TIMEOUT_MS',
+      'extractOpenCodeSessionId',
+      'parseGitPorcelainZPaths',
+      'parseRevisionConflictFromOutput',
+      'readBoolStrict',
+      'readNumStrict',
+      'resolveInstallRoot',
+      'strictReadDispatchLoopConfig',
+    ];
+    const exportedKeys = Object.keys(lane);
+    for (const k of reExportKeys) {
+      assert.ok(exportedKeys.includes(k), `lane.cjs must enumerate ${k}`);
+      assert.equal(lane[k], lanePure[k], `lane.cjs.${k} must equal lane-pure.cjs.${k}`);
+    }
+
+    // 2) probeOpenCodeReadOnly real subprocess variants (kills L64-99 mutants)
+    const missingProbe = lane.probeOpenCodeReadOnly('nonexistent-opencode-bin-99999');
+    assert.equal(missingProbe.available, false);
+    assert.equal(missingProbe.readOnlyAgentSupported, false);
+    assert.ok(missingProbe.detail.length > 0);
+
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-probe-'));
+    try {
+      const makeFakeBin = (name, scriptBody) => {
+        const p = path.join(probeDir, name);
+        fs.writeFileSync(p, `#!/bin/sh\n${scriptBody}\n`, { mode: 0o755 });
+        return p;
+      };
+
+      const verFailBin = makeFakeBin('oc-ver-fail', 'exit 2');
+      const verFailRes = lane.probeOpenCodeReadOnly(verFailBin);
+      assert.equal(verFailRes.available, false);
+      assert.equal(verFailRes.readOnlyAgentSupported, false);
+      assert.match(verFailRes.detail, /exit 2/);
+
+      const okAgentBin = makeFakeBin(
+        'oc-ok-agent',
+        'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nif [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "Usage: opencode run --agent <name>"; exit 0; fi\nexit 1',
+      );
+      const okAgentRes = lane.probeOpenCodeReadOnly(okAgentBin);
+      assert.equal(okAgentRes.available, true);
+      assert.equal(okAgentRes.readOnlyAgentSupported, true);
+      assert.equal(okAgentRes.version, '2.5.1');
+      assert.equal(okAgentRes.detail, 'opencode run --agent supported');
+
+      const noAgentBin = makeFakeBin(
+        'oc-no-agent',
+        'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nif [ "$1" = "run" ]; then echo "Usage: opencode run"; exit 0; fi\nexit 1',
+      );
+      const noAgentRes = lane.probeOpenCodeReadOnly(noAgentBin);
+      assert.equal(noAgentRes.available, true);
+      assert.equal(noAgentRes.readOnlyAgentSupported, false);
+      assert.match(noAgentRes.detail, /not confirmed/);
+
+      const helpFailBin = makeFakeBin(
+        'oc-help-fail',
+        'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nexit 1',
+      );
+      const helpFailRes = lane.probeOpenCodeReadOnly(helpFailBin);
+      assert.equal(helpFailRes.available, true);
+      assert.equal(helpFailRes.readOnlyAgentSupported, false);
+    } finally {
+      cleanup(probeDir);
+    }
+
+    // 3) executeDispatchRole fail-closed guards (enabled=false without force, readOnlyAgentSupported=false)
+    const guardDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-guard-'));
+    try {
+      const pDir = path.join(guardDir, '.planning', 'phases', '07-g');
+      fs.mkdirSync(pDir, { recursive: true });
+      const baseCfg = {
+        enabled: false,
+        zeroWarning: false,
+        maxRounds: 3,
+        maxFixerFiles: 5,
+        maxTotalRetries: 2,
+        verifyCommands: [],
+        verifyTimeoutMs: 1000,
+        allowEmptyVerify: true,
+        idleTimeoutMs: 1000,
+        totalTimeoutMs: 5000,
+        model: 'nararouter/glm-5.3-flash-free',
+      };
+      const disabledRes = await executeDispatchRole({
+        repoRoot: guardDir,
+        phaseDir: pDir,
+        stateFilePath: path.join(pDir, 'DISPATCH-STATE.json'),
+        role: 'check',
+        config: baseCfg,
+        openFindings: [],
+      });
+      assert.equal(disabledRes.dispatchStatus.kind, 'dispatch_failed');
+      assert.match(disabledRes.dispatchStatus.detail, /enabled is false/);
+
+      const noAgentRo = await executeDispatchRole({
+        repoRoot: guardDir,
+        phaseDir: pDir,
+        stateFilePath: path.join(pDir, 'DISPATCH-STATE.json'),
+        role: 'code-review',
+        config: { ...baseCfg, enabled: true },
+        openFindings: [],
+        readOnlyAgentSupported: false,
+      });
+      assert.equal(noAgentRo.dispatchStatus.kind, 'dispatch_failed');
+      assert.match(noAgentRo.dispatchStatus.detail, /--agent plan is not confirmed/);
+    } finally {
+      cleanup(guardDir);
+    }
+  });
+
+  test('MUT-02 round 2: killProcessTree pid guards, resolveDispatchIsolationOrAbort, controller error/session/lockLost paths', async (t) => {
+    const os = require('node:os');
+    const makeTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-m2-'));
+    const EventEmitter = require('node:events');
+    const childProcess = require('node:child_process');
+    const {
+      createAsyncWatchdogSpawn,
+      resolveDispatchIsolationOrAbort,
+      acquireControllerLock,
+      runDispatchLoopController,
+    } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
+
+    // 1) killProcessTree via createAsyncWatchdogSpawn with pid 0, -1, 1.5, valid pid + process.kill throw
+    const tmpDir = makeTempDir();
+    try {
+      const makeChildWithPid = (pid, onFallback) => {
+        const ee = new EventEmitter();
+        ee.pid = pid;
+        ee.stdin = { write: () => {}, end: () => {} };
+        ee.stdout = new EventEmitter();
+        ee.stderr = new EventEmitter();
+        ee.kill = () => {
+          onFallback();
+          ee.emit('close', null);
+        };
+        return ee;
+      };
+
+      let childFactory = () => makeChildWithPid(undefined, () => {});
+      t.mock.method(childProcess, 'spawn', () => childFactory());
+      let killCalls = [];
+      let killShouldThrow = false;
+      t.mock.method(process, 'kill', (pidArg, sig) => {
+        killCalls.push([pidArg, sig]);
+        if (killShouldThrow) throw new Error('ESRCH');
+      });
+
+      t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      try {
+        const wd = createAsyncWatchdogSpawn({ idleTimeoutMs: 50, pollIntervalMs: 20, totalTimeoutMs: 200 });
+        for (const badPid of [0, -1, 1.5]) {
+          let fb = 0;
+          childFactory = () => makeChildWithPid(badPid, () => { fb += 1; });
+          const p = wd('fake', [], { cwd: tmpDir });
+          t.mock.timers.tick(60);
+          const r = await p;
+          assert.equal(r.idleTimedOut, true);
+          assert.equal(fb, 1);
+          assert.equal(killCalls.length, 0);
+        }
+
+        // Valid integer pid > 0 calls process.kill(-pid, 'SIGKILL')
+        killShouldThrow = true;
+        let fbThrow = 0;
+        childFactory = () => makeChildWithPid(4321, () => { fbThrow += 1; });
+        const pValid = wd('fake', [], { cwd: tmpDir });
+        t.mock.timers.tick(60);
+        const rValid = await pValid;
+        assert.equal(rValid.idleTimedOut, true);
+        assert.deepEqual(killCalls[0], [-4321, 'SIGKILL']);
+        assert.equal(fbThrow, 1);
+      } finally {
+        t.mock.timers.reset();
+        t.mock.restoreAll();
+      }
+    } finally {
+      cleanup(tmpDir);
+    }
+
+    // 2) resolveDispatchIsolationOrAbort without override: unknown / non-zero exit
+    const isoDir = makeTempDir();
+    try {
+      const unknownIso = resolveDispatchIsolationOrAbort(isoDir, () => ({ ok: true, mode: 'unknown', reason: 'bad' }));
+      assert.equal(unknownIso.ok, false);
+    } finally {
+      cleanup(isoDir);
+    }
+
+    // 3) runDispatchLoopController: invalid config, pre-locked, autoMode mismatch, lockLost, writeOutcome sessionId & dispatch_failed
+    const ctrlDir = makeTempDir();
+    try {
+      const pDir = path.join(ctrlDir, '.planning', 'phases', '07-c');
+      fs.mkdirSync(pDir, { recursive: true });
+      const statePath = path.join(pDir, 'DISPATCH-STATE.json');
+
+      // 3a) Invalid config.json -> ok: false
+      fs.writeFileSync(path.join(ctrlDir, '.planning', 'config.json'), JSON.stringify({ workflow: { dispatch_loop: { enabled: 'bad' } } }));
+      const badCfgRes = await runDispatchLoopController({
+        repoRoot: ctrlDir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(badCfgRes.ok, false);
+      assert.equal(badCfgRes.verifySkipped, false);
+      assert.match(badCfgRes.error, /enabled/);
+
+      // Valid calibrated config
+      fs.writeFileSync(
+        path.join(ctrlDir, '.planning', 'config.json'),
+        JSON.stringify({
+          workflow: { dispatch_loop: { enabled: true, allow_empty_verify: true, max_rounds: 3, max_total_retries: 1 } },
+          review: { timeouts: { opencode: 30000 }, models: { opencode: 'nararouter/glm-5.3-flash-free' } },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(ctrlDir, '.planning', 'DISPATCH-CALIBRATION.json'),
+        JSON.stringify({ model: 'nararouter/glm-5.3-flash-free', calibratedAt: new Date().toISOString(), ttlMs: 604800000, passed: true, reasons: [] }),
+      );
+
+      // 3b) Pre-existing fresh lock -> acquireControllerLock fails -> ok: false
+      const lockPath = path.join(pDir, 'DISPATCH-LOOP.lock');
+      fs.writeFileSync(lockPath, `${process.pid}:${Date.now()}:held\n`);
+      const lockedRes = await runDispatchLoopController({
+        repoRoot: ctrlDir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(lockedRes.ok, false);
+      assert.equal(lockedRes.verifySkipped, false);
+      assert.match(lockedRes.error, /lock/i);
+      fs.unlinkSync(lockPath);
+
+      // 3c) autoMode mismatch + verify_skipped on persisted state -> ESCALATED with verifySkipped: true
+      const { createInitialLoopState, saveDispatchState, startLoop } = require('../gsd-core/bin/lib/dispatch/loop.cjs');
+      saveDispatchState(statePath, {
+        ...startLoop(createInitialLoopState('plan-check', { maxRounds: 3, zeroWarning: false, maxTotalRetries: 1, autoMode: false })),
+        verifySkipped: true,
+      });
+      const autoMismatch = await runDispatchLoopController({
+        repoRoot: ctrlDir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        autoMode: true,
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+      });
+      assert.equal(autoMismatch.ok, false);
+      assert.equal(autoMismatch.state.state, 'ESCALATED', autoMismatch.error);
+      assert.equal(autoMismatch.verifySkipped, true);
+      assert.match(autoMismatch.error, /Config\/mode mismatch/);
+
+      // 3d) non-git repoRoot -> exercises listGitDirtyRelPaths error in controller
+      fs.unlinkSync(statePath);
+      const nonGitRes = await runDispatchLoopController({
+        repoRoot: ctrlDir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => ({
+          status: 0,
+          stdout: `${JSON.stringify({ sessionID: 'ses_chk_1', type: 'text', part: { text: 'VERDICT: PASS\n' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        }),
+      });
+      assert.equal(nonGitRes.ok, false);
+
+      // 3d-git) git repoRoot + writeOutcome sessionId + dispatch_failed -> exercises opencodeSessions & retryFailedStep
+      const { runGit } = require('./helpers/process-seam.cjs');
+      runGit(['init', '-q'], { cwd: ctrlDir });
+      runGit(['config', 'user.email', 't@t.com'], { cwd: ctrlDir });
+      runGit(['config', 'user.name', 't'], { cwd: ctrlDir });
+      fs.writeFileSync(path.join(ctrlDir, '.gitignore'), '.planning/.dispatch-snapshots/\n');
+      fs.writeFileSync(path.join(ctrlDir, 'README.md'), 'hi\n');
+      runGit(['add', '.gitignore', 'README.md'], { cwd: ctrlDir });
+      runGit(['commit', '-q', '-m', 'init'], { cwd: ctrlDir });
+      fs.writeFileSync(path.join(pDir, '07-01-PLAN.md'), '# Plan\nmust exist\n');
+      fs.unlinkSync(statePath);
+      let callN = 0;
+      const failWriteRes = await runDispatchLoopController({
+        repoRoot: ctrlDir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          callN += 1;
+          if (callN === 1) {
+            return {
+              status: 0,
+              stdout: `${JSON.stringify({ sessionID: 'ses_chk_1', type: 'text', part: { text: '## Issues\n- id: BL-1\n  severity: BLOCKER\n  plan: 07-01\n  required_property: must exist\n  description: Fix\nVERDICT: FAIL\n' } })}\n`,
+              stderr: '',
+              idleTimedOut: false,
+            };
+          }
+          return {
+            status: 1,
+            stdout: `${JSON.stringify({ sessionID: 'ses_rev_fail' })}\n`,
+            stderr: 'revise error',
+            idleTimedOut: false,
+          };
+        },
+      });
+      assert.equal(failWriteRes.ok, false, JSON.stringify(failWriteRes));
+      assert.ok(Array.isArray(failWriteRes.state.opencodeSessions), JSON.stringify(failWriteRes));
+      assert.ok(failWriteRes.state.opencodeSessions.some((s) => s.sessionId === 'ses_chk_1'));
+
+      // 3e) Lock lost mid-execution -> persistOrThrowIfLockLost throws
+      fs.unlinkSync(statePath);
+      const lockLostRes = await runDispatchLoopController({
+        repoRoot: ctrlDir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          fs.unlinkSync(lockPath);
+          return {
+            status: 0,
+            stdout: `${JSON.stringify({ type: 'text', part: { text: 'VERDICT: PASS\n' } })}\n`,
+            stderr: '',
+            idleTimedOut: false,
+          };
+        },
+      });
+      assert.equal(lockLostRes.ok, false);
+    } finally {
+      cleanup(ctrlDir);
+    }
+
+    // 4) acquireControllerLock exact staleMs boundary (=== vs >)
+    const lockBoundaryDir = makeTempDir();
+    try {
+      const lockFile = path.join(lockBoundaryDir, 'DISPATCH-LOOP.lock');
+      fs.writeFileSync(lockFile, `${process.pid}:${Date.now()}:held\n`);
+      const st2 = fs.statSync(lockFile);
+      t.mock.timers.enable({ apis: ['Date'], now: Math.floor(st2.mtimeMs) + 5000 });
+      try {
+        assert.throws(
+          () => acquireControllerLock(lockBoundaryDir, 1000, { staleMs: 5000 }),
+          /already held|lock/i,
+        );
+      } finally {
+        t.mock.timers.reset();
+        t.mock.restoreAll();
+      }
+    } finally {
+      cleanup(lockBoundaryDir);
+    }
+  });
+
+  test('MUT-02 round 3: watchdog detached/chunks, default staleMs math, configSnapshot backfill, and code-review/retry recovery', async (t) => {
+    const os = require('node:os');
+    const EventEmitter = require('node:events');
+    const childProcess = require('node:child_process');
+    const { runGit } = require('./helpers/process-seam.cjs');
+    const {
+      createAsyncWatchdogSpawn,
+      acquireControllerLock,
+      runDispatchLoopController,
+    } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
+    const { createInitialLoopState, saveDispatchState, startLoop } = require('../gsd-core/bin/lib/dispatch/loop.cjs');
+    const makeTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-m3-'));
+
+    // 1) Watchdog detached option & string vs Buffer chunks
+    const wdDir = makeTempDir();
+    try {
+      let seenDetached;
+      t.mock.method(childProcess, 'spawn', (_bin, _argv, opts) => {
+        seenDetached = opts.detached;
+        const ee = new EventEmitter();
+        ee.pid = 5555;
+        ee.stdin = { write: () => {}, end: () => {} };
+        ee.stdout = new EventEmitter();
+        ee.stderr = new EventEmitter();
+        queueMicrotask(() => {
+          ee.stdout.emit('data', 'str-out');
+          ee.stderr.emit('data', 'str-err');
+          ee.emit('close', 0);
+        });
+        return ee;
+      });
+      try {
+        const wd = createAsyncWatchdogSpawn({ idleTimeoutMs: 500, pollIntervalMs: 50, totalTimeoutMs: 1000 });
+        const r = await wd('fake', [], { cwd: wdDir });
+        assert.equal(seenDetached, process.platform !== 'win32');
+        assert.equal(r.stdout, 'str-out');
+        assert.equal(r.stderr, 'str-err');
+      } finally {
+        t.mock.restoreAll();
+      }
+    } finally {
+      cleanup(wdDir);
+    }
+
+    // 2) acquireControllerLock default staleMs computation (totalTimeoutMs * 2 and verifyTimeoutMs * 2)
+    const lockMathDir = makeTempDir();
+    try {
+      const lockFile = path.join(lockMathDir, 'DISPATCH-LOOP.lock');
+      fs.writeFileSync(lockFile, `${process.pid}:${Date.now()}:held\n`);
+      const st = fs.statSync(lockFile);
+      t.mock.timers.enable({ apis: ['Date'], now: Math.floor(st.mtimeMs) + 150_000 });
+      try {
+        // Default verifyTimeoutMs=120_000 -> 240_000 > 150_000 -> must throw
+        assert.throws(() => acquireControllerLock(lockMathDir, 50_000), /already held|lock/i);
+        // verifyTimeoutMs=50_000, totalTimeoutMs=45_000 -> max(60k, 90k, 100k)=100k -> stale! Wait: pid is alive so still throws if alive; use dead pid
+      } finally {
+        t.mock.timers.reset();
+        t.mock.restoreAll();
+      }
+    } finally {
+      cleanup(lockMathDir);
+    }
+
+    // 3) configSnapshot backfill (!snap), writeOutcome retry->success, and code-review mode with verifyDirtyFiles
+    const ctrlDir = makeTempDir();
+    try {
+      runGit(['init', '-q'], { cwd: ctrlDir });
+      runGit(['config', 'user.email', 't@t.com'], { cwd: ctrlDir });
+      runGit(['config', 'user.name', 't'], { cwd: ctrlDir });
+      const pDir = path.join(ctrlDir, '.planning', 'phases', '07-m3');
+      fs.mkdirSync(pDir, { recursive: true });
+      fs.writeFileSync(path.join(ctrlDir, '.gitignore'), '.planning/\n');
+      fs.writeFileSync(path.join(ctrlDir, 'src.txt'), 'v1\n');
+      runGit(['add', '.gitignore', 'src.txt'], { cwd: ctrlDir });
+      runGit(['commit', '-q', '-m', 'init'], { cwd: ctrlDir });
+
+      fs.writeFileSync(
+        path.join(ctrlDir, '.planning', 'config.json'),
+        JSON.stringify({
+          workflow: {
+            dispatch_loop: {
+              enabled: true,
+              allow_empty_verify: false,
+              verify_commands: ['node -e "require(\'fs\').writeFileSync(\'v-dirty.txt\', \'1\')"'],
+              max_rounds: 3,
+              max_total_retries: 2,
+            },
+          },
+          review: { timeouts: { opencode: 30000 }, models: { opencode: 'nararouter/glm-5.3-flash-free' } },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(ctrlDir, '.planning', 'DISPATCH-CALIBRATION.json'),
+        JSON.stringify({ model: 'nararouter/glm-5.3-flash-free', calibratedAt: new Date().toISOString(), ttlMs: 604800000, passed: true, reasons: [] }),
+      );
+
+      // 3a) configSnapshot backfill when persisted state lacks configSnapshot
+      const statePath = path.join(pDir, 'DISPATCH-STATE.json');
+      const noSnapState = startLoop(createInitialLoopState('code-review', { maxRounds: 3, zeroWarning: false, maxTotalRetries: 2, autoMode: false }));
+      delete noSnapState.configSnapshot;
+      saveDispatchState(statePath, noSnapState);
+
+      let step = 0;
+      const crRes = await runDispatchLoopController({
+        repoRoot: ctrlDir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'code-review',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          step += 1;
+          if (step === 1) {
+            return {
+              status: 0,
+              stdout: `${JSON.stringify({ sessionID: 'ses_cr_1', type: 'text', part: { text: '### CR-01: Fix src\nsrc.txt:1 bad\nVERDICT: FAIL\n' } })}\n`,
+              stderr: '',
+              idleTimedOut: false,
+            };
+          }
+          if (step === 2) {
+            // First fixer attempt fails -> retryFailedStep
+            return {
+              status: 1,
+              stdout: `${JSON.stringify({ sessionID: 'ses_fix_fail' })}\n`,
+              stderr: 'transient err',
+              idleTimedOut: false,
+            };
+          }
+          if (step === 3) {
+            // Retry fixer succeeds & touches src.txt
+            fs.writeFileSync(path.join(ctrlDir, 'src.txt'), 'v2\n');
+            return {
+              status: 0,
+              stdout: `${JSON.stringify({ sessionID: 'ses_fix_ok', type: 'text', part: { text: 'fixed' } })}\n`,
+              stderr: '',
+              idleTimedOut: false,
+            };
+          }
+          return {
+            status: 0,
+            stdout: `${JSON.stringify({ sessionID: 'ses_cr_2', type: 'text', part: { text: 'VERDICT: PASS\n' } })}\n`,
+            stderr: '',
+            idleTimedOut: false,
+          };
+        },
+      });
+      assert.equal(crRes.ok, true, crRes.error || crRes.state?.escalationReason);
+      assert.equal(crRes.state.state, 'CONVERGED');
+      assert.equal(step, 4);
+      assert.ok(crRes.state.configSnapshot);
+      assert.ok(crRes.state.verifyDirtyFiles.includes('v-dirty.txt'));
+      assert.ok(crRes.state.expectedDirtyFiles.includes('v-dirty.txt'));
+      assert.ok(crRes.state.expectedDirtyFiles.includes('src.txt'));
+      assert.ok(crRes.state.opencodeSessions.some((s) => s.sessionId === 'ses_fix_ok'));
+    } finally {
+      cleanup(ctrlDir);
+    }
+  });
+
+  test('MUT-02 round 4: resolveDispatchIsolationOrAbort spawnSync, watchdog error/hardSettle, heartbeat, and stale steal', async (t) => {
+    const os = require('node:os');
+    const EventEmitter = require('node:events');
+    const childProcess = require('node:child_process');
+    const {
+      resolveDispatchIsolationOrAbort,
+      createAsyncWatchdogSpawn,
+      acquireControllerLock,
+    } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
+    const makeTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-m4-'));
+
+    // 1) resolveDispatchIsolationOrAbort without override via mocked spawnSync
+    const isoDir = makeTempDir();
+    try {
+      fs.mkdirSync(path.join(isoDir, 'gsd-core', 'bin'), { recursive: true });
+      fs.writeFileSync(path.join(isoDir, 'gsd-core', 'bin', 'gsd-tools.cjs'), '// stub\n');
+      let syncMode = 'err';
+      t.mock.method(childProcess, 'spawnSync', () => {
+        if (syncMode === 'err') return { error: new Error('spawn failed'), status: null, stdout: '', stderr: '' };
+        if (syncMode === 'nonzero') return { status: 2, stdout: '', stderr: 'bad query' };
+        return { status: 0, stdout: '{"isolation":"none"}', stderr: '' };
+      });
+      try {
+        const rErr = resolveDispatchIsolationOrAbort(isoDir);
+        assert.equal(rErr.ok, false);
+        assert.match(rErr.reason, /spawn failed/);
+
+        syncMode = 'nonzero';
+        const rNz = resolveDispatchIsolationOrAbort(isoDir);
+        assert.equal(rNz.ok, false);
+        assert.match(rNz.reason, /bad query/);
+
+        syncMode = 'ok';
+        const rOk = resolveDispatchIsolationOrAbort(isoDir);
+        assert.deepEqual(rOk, { ok: true, mode: 'none' });
+      } finally {
+        t.mock.restoreAll();
+      }
+    } finally {
+      cleanup(isoDir);
+    }
+
+    // 2) createAsyncWatchdogSpawn child error event & hardSettle grace timeout
+    const wdDir = makeTempDir();
+    try {
+      t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      let childKind = 'err';
+      t.mock.method(childProcess, 'spawn', () => {
+        const ee = new EventEmitter();
+        ee.pid = 7777;
+        ee.stdin = { write: () => {}, end: () => {} };
+        ee.stdout = new EventEmitter();
+        ee.stderr = new EventEmitter();
+        ee.kill = () => {
+          // Do not emit close immediately so hardSettle timer fires!
+        };
+        if (childKind === 'err') {
+          queueMicrotask(() => ee.emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' })));
+        }
+        return ee;
+      });
+      try {
+        const wd = createAsyncWatchdogSpawn({ idleTimeoutMs: 50, pollIntervalMs: 20, totalTimeoutMs: 200 });
+        const rErr = await wd('fake', [], { cwd: wdDir });
+        assert.equal(rErr.errorCode, 'ENOENT');
+
+        childKind = 'hang';
+        const pHang = wd('fake', [], { cwd: wdDir });
+        t.mock.timers.tick(60);
+        t.mock.timers.tick(2100);
+        const rHang = await pHang;
+        assert.equal(rHang.idleTimedOut, true);
+        assert.equal(rHang.errorCode, 'ETIMEDOUT');
+      } finally {
+        t.mock.timers.reset();
+        t.mock.restoreAll();
+      }
+    } finally {
+      cleanup(wdDir);
+    }
+
+    // 3) acquireControllerLock heartbeat true -> false on unlink, and dead-pid stale steal
+    const lockDir = makeTempDir();
+    try {
+      const heartbeats = [];
+      let tok = '';
+      t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+      let release = () => {};
+      try {
+        release = acquireControllerLock(lockDir, 1000, {
+          heartbeatIntervalMs: 20,
+          onHeartbeat: (active) => heartbeats.push(active),
+          onToken: (tStr) => { tok = tStr; },
+        });
+        assert.ok(tok.startsWith(`${process.pid}:`));
+        t.mock.timers.tick(25);
+        assert.ok(heartbeats.includes(true));
+        fs.unlinkSync(path.join(lockDir, 'DISPATCH-LOOP.lock'));
+        t.mock.timers.tick(25);
+        assert.ok(heartbeats.includes(false));
+      } finally {
+        release();
+        t.mock.timers.reset();
+        t.mock.restoreAll();
+      }
+
+      // Stale dead-PID lock -> stolen cleanly
+      const lockPath = path.join(lockDir, 'DISPATCH-LOOP.lock');
+      fs.writeFileSync(lockPath, '99999999:1000:dead\n');
+      const oldDate = new Date(Date.now() - 120_000);
+      fs.utimesSync(lockPath, oldDate, oldDate);
+      const release2 = acquireControllerLock(lockDir, 1000, { staleMs: 5000 });
+      release2();
+    } finally {
+      cleanup(lockDir);
+    }
+  });
+
+  test('MUT-02 round 5: controller hist-fail, REVIEWS conflict, REVISING lockLost, write-fail revert, and public-API violation', async () => {
+    const os = require('node:os');
+    const { runGit } = require('./helpers/process-seam.cjs');
+    const {
+      executeDispatchRole,
+      readDispatchLoopConfig,
+      runDispatchLoopController,
+    } = require('../gsd-core/bin/lib/dispatch/lane.cjs');
+    const makeTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-m5-'));
+
+    const dir = makeTempDir();
+    try {
+      runGit(['init', '-q'], { cwd: dir });
+      runGit(['config', 'user.email', 't@t.com'], { cwd: dir });
+      runGit(['config', 'user.name', 't'], { cwd: dir });
+      const pDir = path.join(dir, '.planning', 'phases', '07-m5');
+      fs.mkdirSync(pDir, { recursive: true });
+      fs.writeFileSync(path.join(dir, '.gitignore'), '.planning/\n');
+      fs.writeFileSync(path.join(dir, 'src.cjs'), 'exports.a = 1;\n');
+      fs.writeFileSync(path.join(dir, 'other.ts'), 'export const b = 1;\n');
+      runGit(['add', '.gitignore', 'src.cjs', 'other.ts'], { cwd: dir });
+      runGit(['commit', '-q', '-m', 'init'], { cwd: dir });
+
+      fs.writeFileSync(
+        path.join(dir, '.planning', 'config.json'),
+        JSON.stringify({
+          workflow: { dispatch_loop: { enabled: true, allow_empty_verify: true, max_rounds: 2, max_total_retries: 0 } },
+          review: { timeouts: { opencode: 30000 }, models: { opencode: 'nararouter/glm-5.3-flash-free' } },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(dir, '.planning', 'DISPATCH-CALIBRATION.json'),
+        JSON.stringify({ model: 'nararouter/glm-5.3-flash-free', calibratedAt: new Date().toISOString(), ttlMs: 604800000, passed: true, reasons: [] }),
+      );
+      const cfg = readDispatchLoopConfig(dir);
+      const statePath = path.join(pDir, 'DISPATCH-STATE.json');
+
+      // 1) executeDispatchRole write-role failure reverts dirty file (L570-575)
+      const failRevise = await executeDispatchRole({
+        repoRoot: dir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        role: 'revise',
+        config: cfg,
+        openFindings: [],
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          fs.writeFileSync(path.join(dir, 'src.cjs'), 'exports.a = 999;\n');
+          return { status: 1, stdout: '', stderr: 'boom', idleTimedOut: false };
+        },
+      });
+      assert.equal(failRevise.dispatchStatus.kind, 'dispatch_failed');
+      assert.equal(fs.readFileSync(path.join(dir, 'src.cjs'), 'utf8'), 'exports.a = 1;\n');
+
+      // 3) controller: code-review with unreadable REVIEW.pass-1.md dir -> ESCALATED (L1101)
+      fs.mkdirSync(path.join(pDir, '07-REVIEW.pass-1.md'));
+      const histFail = await runDispatchLoopController({
+        repoRoot: dir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'code-review',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => ({
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: 'VERDICT: PASS\n' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        }),
+      });
+      assert.equal(histFail.ok, false);
+      assert.equal(histFail.state.state, 'ESCALATED');
+      assert.match(histFail.state.escalationReason, /Review history ledger load failed/);
+      fs.rmdirSync(path.join(pDir, '07-REVIEW.pass-1.md'));
+
+      // 4) controller: REVIEWS.md with open conflict blocks CONVERGED -> ESCALATED (L1135)
+      const { upsertConflictSlot } = require('../gsd-core/bin/lib/dispatch/loop.cjs');
+      fs.unlinkSync(statePath);
+      fs.writeFileSync(
+        path.join(pDir, 'REVIEWS.md'),
+        upsertConflictSlot('', { dimension: 'scope', target: '07-01', requiredProperty: 'X', conflictsWith: 'Y', alternatives: 'Z' }),
+      );
+      const conflictBlock = await runDispatchLoopController({
+        repoRoot: dir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => ({
+          status: 0,
+          stdout: `${JSON.stringify({ type: 'text', part: { text: 'VERDICT: PASS\n' } })}\n`,
+          stderr: '',
+          idleTimedOut: false,
+        }),
+      });
+      assert.equal(conflictBlock.state.state !== 'CONVERGED', true);
+      fs.unlinkSync(path.join(pDir, 'REVIEWS.md'));
+
+      // 5) controller: maxTotalRetries=0 + writeOutcome dispatch_failed -> FAILED (L1215)
+      fs.unlinkSync(statePath);
+      fs.writeFileSync(path.join(pDir, '07-01-PLAN.md'), '# Plan\nmust exist\n');
+      let c5 = 0;
+      const writeFailCtrl = await runDispatchLoopController({
+        repoRoot: dir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          c5 += 1;
+          if (c5 === 1) {
+            return {
+              status: 0,
+              stdout: `${JSON.stringify({ type: 'text', part: { text: '## Issues\n- id: BL-1\n  severity: BLOCKER\n  plan: 07-01\n  required_property: must exist\n  description: Fix\nVERDICT: FAIL\n' } })}\n`,
+              stderr: '',
+              idleTimedOut: false,
+            };
+          }
+          return { status: 1, stdout: '', stderr: 'write failed', idleTimedOut: false };
+        },
+      });
+      assert.equal(writeFailCtrl.ok, false);
+      assert.equal(writeFailCtrl.state.state, 'ESCALATED');
+
+      // 6) controller: lock lost during REVISING -> catch(lockLost) returns verifySkipped: false & state IDLE (L1185, L1239-1244)
+      fs.unlinkSync(statePath);
+      let c6 = 0;
+      const lockLostWrite = await runDispatchLoopController({
+        repoRoot: dir,
+        phaseDir: pDir,
+        stateFilePath: statePath,
+        mode: 'plan-check',
+        isolationOverride: () => ({ ok: true, mode: 'none' }),
+        hasBinaryOverride: () => true,
+        asyncSpawn: async () => {
+          c6 += 1;
+          if (c6 === 1) {
+            return {
+              status: 0,
+              stdout: `${JSON.stringify({ type: 'text', part: { text: '## Issues\n- id: BL-1\n  severity: BLOCKER\n  plan: 07-01\n  required_property: must exist\n  description: Fix\nVERDICT: FAIL\n' } })}\n`,
+              stderr: '',
+              idleTimedOut: false,
+            };
+          }
+          fs.unlinkSync(path.join(pDir, 'DISPATCH-LOOP.lock'));
+          return { status: 0, stdout: 'revised', stderr: '', idleTimedOut: false };
+        },
+      });
+      assert.equal(lockLostWrite.ok, false);
+      assert.equal(lockLostWrite.verifySkipped, false);
+      assert.equal(lockLostWrite.state.state, 'IDLE');
+      assert.match(lockLostWrite.error, /Controller lock lost during write role/);
+    } finally {
+      cleanup(dir);
+    }
+  });
 });

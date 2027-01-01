@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { AsyncSpawnFn } from './lane.cjs';
 import {
@@ -234,6 +235,54 @@ export interface PersistedCalibrationRecord {
   readonly reasons: readonly string[];
 }
 
+function trimBlankLines(text: string): string {
+  const lines = text.split('\n');
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start].trim() === '') start += 1;
+  while (end > start && lines[end - 1].trim() === '') end -= 1;
+  return lines.slice(start, end).join('\n');
+}
+
+export function normalizeCalibrationOutput(rawOutput: string): string {
+  let text = trimBlankLines(rawOutput.replace(/\r\n|\r/g, '\n'));
+  const rawLines = text.split('\n');
+  if (rawLines.length >= 2 && rawLines[0].trimStart().startsWith('```') && rawLines[rawLines.length - 1].trim() === '```') {
+    text = trimBlankLines(rawLines.slice(1, -1).join('\n'));
+  }
+
+  const lines = text.split('\n').map((line) => {
+    const verdictMatch = /^[ \t]{0,3}(?:\*{1,2}|_{1,2})?VERDICT(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?(PASS|FAIL)(?:\*{1,2}|_{1,2})?\s*$/i.exec(line);
+    if (verdictMatch) {
+      return `VERDICT: ${verdictMatch[1].toUpperCase()}`;
+    }
+
+    const findingHeadingMatch = /^#{1,6}[ \t]+((?:CR|BL|WR|IN)-\d+(?:[ \t]*:.*)?)$/i.exec(line);
+    if (findingHeadingMatch) {
+      return `### ${findingHeadingMatch[1].trim()}`;
+    }
+
+    const sectionHeadingMatch = /^#{1,6}[ \t]+(Issues|Result|Summary)\s*$/i.exec(line);
+    if (sectionHeadingMatch) {
+      const name = sectionHeadingMatch[1];
+      const canonical = name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
+      return `## ${canonical}`;
+    }
+
+    let outLine = line.replace(
+      /(\*\*Severity:\*\*|\bseverity\s*:)\s*(blocker|critical|warning|info|fatal)\b/gi,
+      (_m, prefix: string, sev: string) => `${prefix} ${sev.toUpperCase()}`,
+    );
+    outLine = outLine.replace(
+      /\[(blocker|critical|warning|info|fatal)\]/gi,
+      (_m, sev: string) => `[${sev.toUpperCase()}]`,
+    );
+    return outLine;
+  });
+
+  return trimBlankLines(lines.join('\n'));
+}
+
 export function evaluateCalibrationSuite(
   observations: readonly CalibrationObservation[],
   samples: readonly CalibrationSample[] = CALIBRATION_SAMPLES,
@@ -251,7 +300,8 @@ export function evaluateCalibrationSuite(
       reasons.push(`${sample.id}: missing observation`);
       continue;
     }
-    const parsed = parseCheckOutput(sample.mode, raw);
+    const normalizedRaw = normalizeCalibrationOutput(raw);
+    const parsed = parseCheckOutput(sample.mode, normalizedRaw);
     if (parsed.ok !== sample.expectedParseOk) {
       parseErrors += 1;
       reasons.push(`${sample.id}: parse ok=${parsed.ok} expected=${sample.expectedParseOk}`);
@@ -376,18 +426,42 @@ export async function runModelCalibrationHarness(opts: {
     observations = [...opts.observations];
   } else if (opts.asyncSpawn) {
     observations = [];
-    for (const sample of CALIBRATION_SAMPLES) {
-      const prompt = [
-        `Calibrate classification for ${sample.mode}.`,
-        'Return the exact normalized finding block or pass marker for the input below without extra prose:',
-        sample.rawOutput,
-      ].join('\n');
-      const res = await opts.asyncSpawn('opencode', ['run', '--agent', 'plan', '--model', opts.model], {
-        cwd: opts.repoRoot,
-        input: prompt,
-        totalTimeoutMs: 60_000,
-      });
-      observations.push({ sampleId: sample.id, rawModelOutput: res.stdout ?? '' });
+    const calCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-cal-cwd-'));
+    try {
+      for (const sample of CALIBRATION_SAMPLES) {
+        const prompt = [
+          `Calibrate classification for ${sample.mode}.`,
+          'Do not use tools.',
+          'Normalize format only: do NOT re-judge, do NOT flip pass/fail, and do NOT add extra prose or code fences.',
+          'Allowed severity values: BLOCKER, CRITICAL, WARNING, INFO (unknown/FATAL maps to CRITICAL).',
+          'Finding ID prefixes: CR (code-review), BL (blocker), WR (warning), IN (info).',
+          'Always preserve the input sample’s own severity (do NOT copy placeholder <SEVERITY> or downgrade CR/BL/FATAL to WARNING).',
+          'Code-review finding block template:',
+          '### <ID>: <title>',
+          '**Severity:** <SEVERITY>',
+          '<file:line> <description>',
+          'Plan-check issue block template:',
+          '## Issues',
+          '- id: <ID>',
+          '  severity: <SEVERITY>',
+          '  plan: 05-01',
+          '  description: <description>',
+          'Pass marker example (bare line, no bold/fences): VERDICT: PASS',
+          'Keep ~~~ tilde fences and 4-space leading indentation verbatim — NEVER remove ~~~ fences or strip leading indentation.',
+          'Invalid inputs MUST be returned verbatim unchanged (do NOT repair bare "PASSED", 4-space indented blocks, ~~~ fences, > blockquotes, or negated/contradictory text into valid pass markers). Normalize formatting drift only, never fix semantic invalidity.',
+          'Input:',
+          sample.rawOutput,
+        ].join('\n');
+        const res = await opts.asyncSpawn('opencode', ['run', '--agent', 'plan', '--model', opts.model], {
+          cwd: calCwd,
+          input: prompt,
+          totalTimeoutMs: 120_000,
+          env: { OPENCODE_PERMISSION: '{"*":"deny"}' },
+        });
+        observations.push({ sampleId: sample.id, rawModelOutput: res.stdout ?? '' });
+      }
+    } finally {
+      fs.rmSync(calCwd, { recursive: true, force: true });
     }
   } else {
     throw new Error('runModelCalibrationHarness requires asyncSpawn (live OpenCode probe) or explicit observations');

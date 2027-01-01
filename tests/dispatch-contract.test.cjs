@@ -2168,4 +2168,137 @@ describe('dispatch-contract mutation hardening round 5 (micro checklist 1-5)', (
       assert.equal(missing.ok, false, `${mode}: missing verdict must fail-closed`);
     }
   });
+
+  test('MUT-01: parseCheckOutput findings, stripQuotedAndFencedLines, parsePlanIssuesToFindings, and dedup tie-breakers', () => {
+    const {
+      parseCheckOutput,
+      parsePlanIssuesToFindings,
+      deduplicateCrossFormatFindings,
+    } = require('../gsd-core/bin/lib/dispatch/contract.cjs');
+
+    // 1) parseCheckOutput with findings (plan-check & code-review)
+    const planOut = parseCheckOutput('plan-check', '## Issues\n- id: BL-10\n  severity: BLOCKER\n  description: Missing test\n');
+    assert.equal(planOut.ok, true);
+    assert.equal(planOut.explicitPass, false);
+    assert.equal(planOut.findings.length, 1);
+    assert.equal(planOut.findings[0].id, 'BL-10');
+
+    const codeOut = parseCheckOutput('code-review', '### CR-10: Missing guard\nsrc/a.ts:5 unguarded\n');
+    assert.equal(codeOut.ok, true);
+    assert.equal(codeOut.explicitPass, false);
+    assert.equal(codeOut.findings.length, 1);
+    assert.equal(codeOut.findings[0].id, 'CR-10');
+
+    // 2) hasExplicitPassMarker & stripQuotedAndFencedLines boundaries
+    assert.equal(parseCheckOutput('plan-check', '## Result\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '<!-- note -->\n## Result\nPASSED\n').ok, true);
+    assert.equal(parseCheckOutput('plan-check', '""\nstatus: passed\n""').ok, false);
+    assert.equal(parseCheckOutput('plan-check', 'status: passed\n""').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '""\nstatus: passed').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '~~~\n```\n## Result\nPASSED\n~~~\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '```\n~~~\n## Result\nPASSED\n```\n').ok, false);
+    assert.equal(parseCheckOutput('code-review', '## Summary\nLGTM?\n').ok, false);
+    assert.equal(parseCheckOutput('code-review', '## Summary\nNOT YET CLEAN\n').ok, false);
+    assert.equal(parseCheckOutput('code-review', '> ## Summary\n> CLEAN\n').ok, false);
+    assert.equal(parseCheckOutput('code-review', '\t## Summary\n\tCLEAN\n').ok, false);
+
+    // 3) parsePlanIssuesToFindings bracketed bullets, quoted values, fence skip, and ## section exit
+    const planParsed = parsePlanIssuesToFindings([
+      '## Issues',
+      '```yaml',
+      '- [BLOCKER] First bracketed blocker',
+      '- [WARNING] Second bracketed warning',
+      '- id: "WR-20"',
+      '  severity: "info"',
+      '  description: "Quoted fields"',
+      '## Summary',
+      '- [BLOCKER] Must not be parsed outside Issues',
+    ].join('\n'));
+    assert.equal(planParsed.length, 3);
+    assert.equal(planParsed[0].severity, 'critical');
+    assert.equal(planParsed[1].severity, 'warning');
+    assert.equal(planParsed[2].id, 'WR-20');
+    assert.equal(planParsed[2].severity, 'info');
+    assert.equal(planParsed[2].description, 'Quoted fields');
+
+    // 4) mergeFindingMaxSeverity equal-severity tie-breaker & deduplicateCrossFormatFindings alias-only
+    const fBase = makeFinding({ id: 'BL-1', severity: 'warning', preDowngradeSeverity: 'warning', description: 'first' });
+    const fSame = makeFinding({ id: 'BL-1', severity: 'warning', preDowngradeSeverity: 'warning', description: 'second' });
+    const mergedEq = deduplicateCrossFormatFindings([fBase], [fSame]);
+    assert.equal(mergedEq.length, 1);
+    assert.equal(mergedEq[0].severity, 'warning');
+    assert.equal(mergedEq[0].preDowngradeSeverity, 'warning');
+    assert.equal(mergedEq[0].description, 'second');
+
+    const noIdA = makeFinding({ id: '', aliasKey: 'file:1', severity: 'warning' });
+    const noIdB = makeFinding({ id: '', aliasKey: 'file:1', severity: 'critical' });
+    const deduped = deduplicateCrossFormatFindings([noIdA], [noIdB]);
+    assert.equal(deduped.length, 1);
+    assert.equal(deduped[0].severity, 'critical');
+  });
+
+  test('MUT-01 round 2: codeAliasCompatible, CURRENT_HEADING_RE, verifyCodeFindingEvidence, and pass/fail regex anchors', () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const {
+      trackFindingRecurrence,
+      parseCurrentReviewFindings,
+      parseCheckOutput,
+      verifyFindingEvidence,
+    } = require('../gsd-core/bin/lib/dispatch/contract.cjs');
+
+    // 1) codeAliasCompatible: sourceKind !== 'code' and evidenceLine undefined vs number
+    const planF = makeFinding({ id: 'P1', sourceKind: 'plan', evidenceFile: 'a.ts', evidenceLine: 10, description: 'shared token overlap here' });
+    const codeF = makeFinding({ id: 'C1', sourceKind: 'code', evidenceFile: 'a.ts', evidenceLine: 10, description: 'shared token overlap here' });
+    const recMixed = trackFindingRecurrence([codeF], [planF]);
+    assert.equal(recMixed[0].recurrence, 1);
+
+    const codeNoLine = makeFinding({ id: 'C2', sourceKind: 'code', evidenceFile: 'a.ts', evidenceLine: undefined, description: 'shared token overlap here' });
+    const recNoLine = trackFindingRecurrence([codeNoLine], [codeF]);
+    assert.equal(recNoLine[0].recurrence, 1);
+
+    // 2) CURRENT_HEADING_RE anchors and multi-whitespace
+    assert.equal(parseCurrentReviewFindings('prefix ### CR-01: Not start\nsrc/a.ts:1 bug\n').length, 0);
+    assert.equal(parseCurrentReviewFindings('### CR-01 extra without colon\nsrc/a.ts:1 bug\n').length, 0);
+    const multiWs = parseCurrentReviewFindings('###  \tCR-01\t : \tSpaced title  \nsrc/a.ts:1 bug\n');
+    assert.equal(multiWs.length, 1);
+    assert.equal(multiWs[0].id, 'CR-01');
+    assert.equal(multiWs[0].title, 'Spaced title');
+
+    // 3) verifyCodeFindingEvidence missing file vs missing line
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-mut2-'));
+    try {
+      fs.writeFileSync(path.join(tmpDir, 'a.ts'), 'line 1\nline 2\n', 'utf8');
+      const noLineRes = verifyFindingEvidence(makeFinding({ sourceKind: 'code', evidenceFile: 'a.ts', evidenceLine: undefined, severity: 'critical', preDowngradeSeverity: 'critical' }), { repoRoot: tmpDir });
+      assert.equal(noLineRes.downgraded, true);
+      assert.equal(noLineRes.severity, 'warning');
+      const noFileRes = verifyFindingEvidence(makeFinding({ sourceKind: 'code', evidenceFile: undefined, evidenceLine: 1, severity: 'critical', preDowngradeSeverity: 'critical' }), { repoRoot: tmpDir });
+      assert.equal(noFileRes.downgraded, true);
+      assert.equal(noFileRes.severity, 'warning');
+    } finally {
+      cleanup(tmpDir);
+    }
+
+    // 4) headingRe anchors & zero-space
+    assert.equal(parseCheckOutput('plan-check', 'Prefix ## Result\nPASSED\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '## Result extra\nPASSED\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '##Result\nPASSED\n').ok, true);
+    assert.equal(parseCheckOutput('code-review', 'Prefix ## Summary\nCLEAN\n').ok, false);
+    assert.equal(parseCheckOutput('code-review', '## Summary extra\nCLEAN\n').ok, false);
+    assert.equal(parseCheckOutput('code-review', '##Summary\nCLEAN\n').ok, true);
+
+    // 5) verdictFailRe anchors, spacing, and single-star variants
+    assert.equal(parseCheckOutput('plan-check', 'In prose VERDICT: FAIL is mentioned.\nVERDICT: PASS\n').ok, true);
+    assert.equal(parseCheckOutput('plan-check', 'VERDICT: FAIL trailing words\nVERDICT: PASS\n').ok, true);
+    assert.equal(parseCheckOutput('plan-check', 'VERDICT:FAIL\nVERDICT: PASS\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', 'VERDICT:  FAIL\nVERDICT: PASS\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '*VERDICT:* *FAIL*\nVERDICT: PASS\n').ok, false);
+    assert.equal(parseCheckOutput('plan-check', '**VERDICT:** **FAIL**\nVERDICT: PASS\n').ok, false);
+
+    // 6) Multi-space negation phrases
+    for (const neg of ['NOT  PASSED', 'NOT  YET  PASSED', 'NOT  CLEAN', 'NOT  YET  CLEAN', 'NEVER  PASSED', 'BLOCKERS  REMAIN', 'ISSUES  REMAIN', 'STILL  BROKEN']) {
+      assert.equal(parseCheckOutput('code-review', `## Summary\nCLEAN\n${neg}\n`).ok, false, neg);
+    }
+  });
 });

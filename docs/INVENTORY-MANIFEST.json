@@ -433,6 +433,7 @@
       "dispatch/contract.cjs",
       "dispatch/index.cjs",
       "dispatch/integration-lane.cjs",
+      "dispatch/lane-pure.cjs",
       "dispatch/lane.cjs",
       "dispatch/logbook.cjs",
       "dispatch/loop.cjs",

@@ -107,6 +107,7 @@ module.exports = {
   "tests/dispatch-contract.test.cjs",
   "tests/dispatch-integration-lane.test.cjs",
   "tests/dispatch-isolation-derived-executor.test.cjs",
+  "tests/dispatch-lane.test.cjs",
   "tests/dispatch-verify.test.cjs",
   "tests/docs-update.test.cjs",
   "tests/drift-whole-change-set.test.cjs",

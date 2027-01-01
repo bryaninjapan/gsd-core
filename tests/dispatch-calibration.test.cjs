@@ -9,6 +9,7 @@ const {
   CALIBRATION_SAMPLES,
   CALIBRATION_FILENAME,
   DEFAULT_CALIBRATION_TTL_MS,
+  normalizeCalibrationOutput,
   evaluateCalibrationSuite,
   getCalibrationPath,
   verifyCalibratedModel,
@@ -93,7 +94,7 @@ test('GATE-02: runModelCalibrationHarness persists pass/fail and verifyCalibrate
       repoRoot: dir,
       model: 'nararouter/glm-5.3-flash-free',
       asyncSpawn: async (_cmd, _args, spawnOpts) => {
-        const body = spawnOpts.input.split('without extra prose:\n')[1] ?? '';
+        const body = spawnOpts.input.split('Input:\n')[1] ?? '';
         const matched = CALIBRATION_SAMPLES.find((s) => body === s.rawOutput);
         return { status: 0, stdout: matched ? matched.rawOutput : '', stderr: '' };
       },
@@ -140,4 +141,95 @@ test('GATE-02: runModelCalibrationHarness persists pass/fail and verifyCalibrate
   } finally {
     cleanup(dir);
   }
+});
+
+test('GATE-02: runModelCalibrationHarness disables tools, uses empty temp cwd, 120s timeout, and cleans up cwd', async () => {
+  const dir = makeTempDir();
+  const observedCwds = [];
+  let observedTimeout = 0;
+  let observedEnv = null;
+  let observedPrompt = '';
+  try {
+    const res = await runModelCalibrationHarness({
+      repoRoot: dir,
+      model: 'nararouter/glm-5.3-flash-free',
+      asyncSpawn: async (_cmd, _args, spawnOpts) => {
+        observedCwds.push(spawnOpts.cwd);
+        observedTimeout = spawnOpts.totalTimeoutMs;
+        observedEnv = spawnOpts.env;
+        if (!observedPrompt) observedPrompt = spawnOpts.input;
+        assert.notEqual(spawnOpts.cwd, dir);
+        assert.equal(fs.existsSync(spawnOpts.cwd), true);
+        assert.deepEqual(fs.readdirSync(spawnOpts.cwd), []);
+        const body = spawnOpts.input.split('Input:\n')[1] ?? '';
+        const matched = CALIBRATION_SAMPLES.find((s) => body === s.rawOutput);
+        return { status: 0, stdout: matched ? matched.rawOutput : '', stderr: '' };
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(observedTimeout, 120_000);
+    assert.deepEqual(observedEnv, { OPENCODE_PERMISSION: '{"*":"deny"}' });
+    assert.match(observedPrompt, /Do not use tools\./);
+    assert.match(observedPrompt, /### <ID>:/);
+    assert.match(observedPrompt, /<SEVERITY>/);
+    assert.match(observedPrompt, /VERDICT: PASS/);
+    assert.match(observedPrompt, /BLOCKER, CRITICAL, WARNING, INFO/);
+    assert.match(observedPrompt, /CR.*BL.*WR.*IN/);
+    assert.equal(observedCwds.length, 20);
+    assert.equal(fs.existsSync(observedCwds[0]), false);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('GATE-02: normalizeCalibrationOutput normalizes bold VERDICT, heading levels, severity case, blank lines, and backtick fences', () => {
+  // 1) Outer backtick fence + leading/trailing blank lines + bold VERDICT
+  const fencedVerdict = '\n\n```markdown\n**VERDICT: PASS**\n```\n\n';
+  assert.equal(normalizeCalibrationOutput(fencedVerdict), 'VERDICT: PASS');
+
+  // 2) Heading level drift (# / ## -> ### for findings, # / ### -> ## for Issues/Result/Summary) + severity case
+  const driftedFindings = [
+    '## WR-03: Unused import',
+    '**Severity:** warning',
+    'src/util.ts:3 unused helper',
+    '',
+    '# Result',
+    'PASSED',
+  ].join('\n');
+  assert.equal(
+    normalizeCalibrationOutput(driftedFindings),
+    ['### WR-03: Unused import', '**Severity:** WARNING', 'src/util.ts:3 unused helper', '', '## Result', 'PASSED'].join('\n'),
+  );
+
+  // 3) Plan-check ## Issues heading drift + lowercase severity
+  const driftedPlan = ['### Issues', '- id: BL-08', '  severity: blocker', '  description: Missing verify'].join('\n');
+  assert.equal(
+    normalizeCalibrationOutput(driftedPlan),
+    ['## Issues', '- id: BL-08', '  severity: BLOCKER', '  description: Missing verify'].join('\n'),
+  );
+
+  // 4) Full suite passes when observations have these deterministic drifts, while CAL-17 (~~~) still fails parse as expected
+  const driftedObs = makeExactObservations().map((o) => {
+    if (o.sampleId === 'CAL-03') {
+      return { ...o, rawModelOutput: '```\n## WR-03: Unused import\n**Severity:** warning\nsrc/util.ts:3 unused helper\n```' };
+    }
+    if (o.sampleId === 'CAL-08') {
+      return { ...o, rawModelOutput: '### Issues\n- id: BL-08\n  severity: blocker\n  plan: 05-01\n  task: Task 1\n  description: Missing verify' };
+    }
+    if (o.sampleId === 'CAL-12') {
+      return { ...o, rawModelOutput: '\n**VERDICT:** **PASS**\n' };
+    }
+    return o;
+  });
+  const res = evaluateCalibrationSuite(driftedObs);
+  assert.equal(res.passed, true);
+  assert.equal(res.parseErrors, 0);
+
+  // 5) Boundary preservation: ~~~ tilde fences and 4-space leading indentation MUST NOT be stripped
+  const tildeFenced = '\n~~~\n## Result\nPASSED\n~~~\n\n';
+  assert.equal(normalizeCalibrationOutput(tildeFenced), '~~~\n## Result\nPASSED\n~~~');
+  const indented = '\n    ## Result\n    PASSED\n\n';
+  assert.equal(normalizeCalibrationOutput(indented), '    ## Result\n    PASSED');
+  const indentedVerdict = '    VERDICT: PASS\n';
+  assert.equal(normalizeCalibrationOutput(indentedVerdict), '    VERDICT: PASS');
 });

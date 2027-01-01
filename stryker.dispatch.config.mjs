@@ -24,6 +24,10 @@ const MODULE_MAP = {
     mutate: ['gsd-core/bin/lib/dispatch/lane.cjs'],
     testFiles: ['tests/dispatch-lane.test.cjs'],
   },
+  'lane-pure': {
+    mutate: ['gsd-core/bin/lib/dispatch/lane-pure.cjs'],
+    testFiles: ['tests/dispatch-lane-pure.test.cjs', 'tests/dispatch-lane.test.cjs'],
+  },
 };
 
 const mod = process.env.DISPATCH_MODULE || 'contract';
@@ -58,9 +62,7 @@ export default {
   thresholds: {
     high: 85,
     low: 80,
-    // GATE-01 partial: lane ratchet floor 65 (achieved 65.13%); target remains 80 in v2.1.
-    // contract, loop, and verify keep hard break: 80 unchanged.
-    break: mod === 'lane' ? 65 : 80,
+    break: 80,
   },
   reporters: ['clear-text', 'progress', 'json', 'html'],
   jsonReporter: {
