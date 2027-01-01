@@ -149,8 +149,12 @@ function main() {
   const results = generateSkills(conversion);
 
   if (WRITE) {
-    fs.rmSync(SKILLS_DIR, { recursive: true, force: true });
     fs.mkdirSync(SKILLS_DIR, { recursive: true });
+    for (const entry of fs.readdirSync(SKILLS_DIR, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name.startsWith(PREFIX)) {
+        fs.rmSync(path.join(SKILLS_DIR, entry.name), { recursive: true, force: true });
+      }
+    }
     for (const { skillName, content } of results) {
       const skillDir = path.join(SKILLS_DIR, skillName);
       fs.mkdirSync(skillDir, { recursive: true });

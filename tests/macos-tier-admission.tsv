@@ -103,6 +103,7 @@ tests/deferred-items-table-rows.process.test.cjs	#7420: joins the tier: runs the
 tests/dispatch-contract.test.cjs	#dispatch: tests cross-platform path containment and citation bounds
 tests/dispatch-integration-lane.test.cjs	#dispatch: tests real symlink containment via fs.realpathSync on POSIX
 tests/dispatch-isolation-derived-executor.test.cjs	baseline (#6551)
+tests/dispatch-lane.test.cjs	#dispatch: tests git worktree, process-tree kill, and lock contention on POSIX/macOS
 tests/dispatch-verify.test.cjs	#dispatch: tests git snapshot and path containment across platforms
 tests/docs-update.test.cjs	baseline (#6551)
 tests/drift-whole-change-set.test.cjs	baseline (#6551)

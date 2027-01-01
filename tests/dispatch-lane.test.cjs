@@ -2420,48 +2420,50 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
     assert.equal(missingProbe.readOnlyAgentSupported, false);
     assert.ok(missingProbe.detail.length > 0);
 
-    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-probe-'));
-    try {
-      const makeFakeBin = (name, scriptBody) => {
-        const p = path.join(probeDir, name);
-        fs.writeFileSync(p, `#!/bin/sh\n${scriptBody}\n`, { mode: 0o755 });
-        return p;
-      };
+    if (process.platform !== 'win32') {
+      const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-probe-'));
+      try {
+        const makeFakeBin = (name, scriptBody) => {
+          const p = path.join(probeDir, name);
+          fs.writeFileSync(p, `#!/bin/sh\n${scriptBody}\n`, { mode: 0o755 });
+          return p;
+        };
 
-      const verFailBin = makeFakeBin('oc-ver-fail', 'exit 2');
-      const verFailRes = lane.probeOpenCodeReadOnly(verFailBin);
-      assert.equal(verFailRes.available, false);
-      assert.equal(verFailRes.readOnlyAgentSupported, false);
-      assert.match(verFailRes.detail, /exit 2/);
+        const verFailBin = makeFakeBin('oc-ver-fail', 'exit 2');
+        const verFailRes = lane.probeOpenCodeReadOnly(verFailBin);
+        assert.equal(verFailRes.available, false);
+        assert.equal(verFailRes.readOnlyAgentSupported, false);
+        assert.match(verFailRes.detail, /exit 2/);
 
-      const okAgentBin = makeFakeBin(
-        'oc-ok-agent',
-        'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nif [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "Usage: opencode run --agent <name>"; exit 0; fi\nexit 1',
-      );
-      const okAgentRes = lane.probeOpenCodeReadOnly(okAgentBin);
-      assert.equal(okAgentRes.available, true);
-      assert.equal(okAgentRes.readOnlyAgentSupported, true);
-      assert.equal(okAgentRes.version, '2.5.1');
-      assert.equal(okAgentRes.detail, 'opencode run --agent supported');
+        const okAgentBin = makeFakeBin(
+          'oc-ok-agent',
+          'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nif [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "Usage: opencode run --agent <name>"; exit 0; fi\nexit 1',
+        );
+        const okAgentRes = lane.probeOpenCodeReadOnly(okAgentBin);
+        assert.equal(okAgentRes.available, true);
+        assert.equal(okAgentRes.readOnlyAgentSupported, true);
+        assert.equal(okAgentRes.version, '2.5.1');
+        assert.equal(okAgentRes.detail, 'opencode run --agent supported');
 
-      const noAgentBin = makeFakeBin(
-        'oc-no-agent',
-        'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nif [ "$1" = "run" ]; then echo "Usage: opencode run"; exit 0; fi\nexit 1',
-      );
-      const noAgentRes = lane.probeOpenCodeReadOnly(noAgentBin);
-      assert.equal(noAgentRes.available, true);
-      assert.equal(noAgentRes.readOnlyAgentSupported, false);
-      assert.match(noAgentRes.detail, /not confirmed/);
+        const noAgentBin = makeFakeBin(
+          'oc-no-agent',
+          'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nif [ "$1" = "run" ]; then echo "Usage: opencode run"; exit 0; fi\nexit 1',
+        );
+        const noAgentRes = lane.probeOpenCodeReadOnly(noAgentBin);
+        assert.equal(noAgentRes.available, true);
+        assert.equal(noAgentRes.readOnlyAgentSupported, false);
+        assert.match(noAgentRes.detail, /not confirmed/);
 
-      const helpFailBin = makeFakeBin(
-        'oc-help-fail',
-        'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nexit 1',
-      );
-      const helpFailRes = lane.probeOpenCodeReadOnly(helpFailBin);
-      assert.equal(helpFailRes.available, true);
-      assert.equal(helpFailRes.readOnlyAgentSupported, false);
-    } finally {
-      cleanup(probeDir);
+        const helpFailBin = makeFakeBin(
+          'oc-help-fail',
+          'if [ "$1" = "--version" ]; then echo "2.5.1"; exit 0; fi\nexit 1',
+        );
+        const helpFailRes = lane.probeOpenCodeReadOnly(helpFailBin);
+        assert.equal(helpFailRes.available, true);
+        assert.equal(helpFailRes.readOnlyAgentSupported, false);
+      } finally {
+        cleanup(probeDir);
+      }
     }
 
     // 3) executeDispatchRole fail-closed guards (enabled=false without force, readOnlyAgentSupported=false)
@@ -2568,7 +2570,9 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
         t.mock.timers.tick(60);
         const rValid = await pValid;
         assert.equal(rValid.idleTimedOut, true);
-        assert.deepEqual(killCalls[0], [-4321, 'SIGKILL']);
+        if (process.platform !== 'win32') {
+          assert.deepEqual(killCalls[0], [-4321, 'SIGKILL']);
+        }
         assert.equal(fbThrow, 1);
       } finally {
         t.mock.timers.reset();
@@ -3092,7 +3096,7 @@ describe('dispatch-lane mutation hardening round 4 (targeted checklist 1-6)', ()
         },
       });
       assert.equal(failRevise.dispatchStatus.kind, 'dispatch_failed');
-      assert.equal(fs.readFileSync(path.join(dir, 'src.cjs'), 'utf8'), 'exports.a = 1;\n');
+      assert.equal(fs.readFileSync(path.join(dir, 'src.cjs'), 'utf8').trim(), 'exports.a = 1;');
 
       // 3) controller: code-review with unreadable REVIEW.pass-1.md dir -> ESCALATED (L1101)
       fs.mkdirSync(path.join(pDir, '07-REVIEW.pass-1.md'));
