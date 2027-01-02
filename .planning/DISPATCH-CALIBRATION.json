@@ -1,0 +1,12 @@
+{
+  "model": "nararouter/glm-5.3-flash-free",
+  "baselineModel": "nararouter/gpt-6-luna-free",
+  "calibratedAt": "2027-01-01T14:08:38.049Z",
+  "ttlMs": 604800000,
+  "passed": true,
+  "totalSamples": 20,
+  "parseErrors": 0,
+  "criticalDeviations": 0,
+  "warningDeviations": 0,
+  "reasons": []
+}

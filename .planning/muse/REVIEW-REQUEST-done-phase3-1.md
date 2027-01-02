@@ -1,0 +1,30 @@
+workspace: gsd-core
+stage: completion
+target: phase3
+files:
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-CONTEXT.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-01-PLAN.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-02-PLAN.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-01-SUMMARY.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-02-SUMMARY.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-REVIEW.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-VERIFICATION.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-E2E-RUN.md
+  - src/dispatch-contract.cts
+  - src/dispatch-loop.cts
+  - src/dispatch-verify.cts
+  - src/dispatch-lane.cts
+  - src/config-loader.cts
+  - src/cli-surface.cts
+  - gsd-core/bin/gsd-tools.cjs
+  - gsd-core/bin/shared/config-schema.manifest.json
+  - gsd-core/workflows/plan-phase.md
+  - gsd-core/workflows/code-review.md
+  - gsd-core/workflows/code-review-fix.md
+  - tests/dispatch-contract.test.cjs
+  - tests/dispatch-loop.test.cjs
+  - tests/dispatch-verify.test.cjs
+  - tests/dispatch-lane.test.cjs
+  - tests/dispatch-cli.test.cjs
+zero_warning: true
+note: Phase 3 OpenCode lane extension, CLI/schema/workflow opt-in wiring, Phase 2 residual hardening, 03-REVIEW.md fixes, and E2E CLI verification (commit 8699db968 on my-feature).

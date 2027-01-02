@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "mode": "plan-check",
+  "state": "CONVERGED",
+  "iteration": 2,
+  "maxRounds": 3,
+  "zeroWarning": false,
+  "prevIssueCount": 5,
+  "retryCount": 0,
+  "maxTotalRetries": 2,
+  "autoMode": false,
+  "conflictCount": 0,
+  "previousConflictProperty": null,
+  "pendingConflict": null,
+  "openFindingIds": [],
+  "round1Findings": [
+    {
+      "id": "BL-PLAN-1",
+      "sourceKind": "plan",
+      "severity": "critical",
+      "preDowngradeSeverity": "critical",
+      "downgraded": false,
+      "dimension": "plan-check",
+      "plan": "05-02",
+      "task": "1",
+      "requiredProperty": "The calibration result, including failed calibration outcomes, is persisted in `.planning/DISPATCH-CALIBRATION.json` with the required schema.",
+      "description": "The phase context requires the calibration result to be persisted, but the task action explicitly says `runModelCalibrationHarness` writes the calibration file only when the suite passes. Failed, mismatched, or otherwise rejected calibration outcomes therefore have no persisted result.",
+      "recurrence": 1,
+      "disposition": "open",
+      "driftDetected": false,
+      "driftFields": [],
+      "evidenceStatus": "verified"
+    },
+    {
+      "id": "BL-PLAN-2",
+      "sourceKind": "plan",
+      "severity": "critical",
+      "preDowngradeSeverity": "critical",
+      "downgraded": false,
+      "dimension": "plan-check",
+      "plan": "05-02",
+      "task": "1",
+      "requiredProperty": "GATE-02 calibration evaluates live OpenCode probe outputs against the `nararouter/gpt-6-luna-free` baseline.",
+      "description": "The task permits `runModelCalibrationHarness` to use an injected runner instead of an OpenCode probe. The plan therefore does not guarantee the required live baseline calibration; its tests can pass entirely with synthetic inputs.",
+      "recurrence": 1,
+      "disposition": "open",
+      "driftDetected": false,
+      "driftFields": [],
+      "evidenceStatus": "verified"
+    },
+    {
+      "id": "BL-PLAN-3",
+      "sourceKind": "plan",
+      "severity": "critical",
+      "preDowngradeSeverity": "critical",
+      "downgraded": false,
+      "dimension": "plan-check",
+      "plan": "05-01",
+      "task": "1",
+      "requiredProperty": "Every OpenCode role invocation records `{ round, role, sessionId, timestamp }` in `DISPATCH-STATE.json`.",
+      "description": "The must-have requires an entry for every OpenCode role invocation, but the task action only says that `opencodeSessions` is validated and persisted by `loop.cts`/`lane.cts`. It does not specify instrumentation at the invocation boundary, nor a test proving that every invocation appends an entry.",
+      "recurrence": 1,
+      "disposition": "open",
+      "driftDetected": false,
+      "driftFields": [],
+      "evidenceStatus": "verified"
+    },
+    {
+      "id": "WR-PLAN-4",
+      "sourceKind": "plan",
+      "severity": "warning",
+      "preDowngradeSeverity": "warning",
+      "downgraded": false,
+      "dimension": "plan-check",
+      "plan": "05-01",
+      "task": "1",
+      "requiredProperty": "All references to the moved dispatch modules and generated flat artifacts are identified and updated.",
+      "description": "The action says to update imports across `gsd-tools.cjs` and `tests/dispatch-*.test.cjs`, while the must-have claims that all repository references are updated. No repository-wide reference audit or verification is planned, and the deleted flat source/output files are not represented in a `files_deleted` field.",
+      "recurrence": 1,
+      "disposition": "open",
+      "driftDetected": false,
+      "driftFields": [],
+      "evidenceStatus": "verified"
+    },
+    {
+      "id": "WR-PLAN-5",
+      "sourceKind": "plan",
+      "severity": "warning",
+      "preDowngradeSeverity": "warning",
+      "downgraded": false,
+      "dimension": "plan-check",
+      "plan": "05-01",
+      "task": "2",
+      "requiredProperty": "The W1 CI verification records the required URL, conclusion, and duration for a successful `ubuntu-latest` run.",
+      "description": "The automated verification only queries `url` indirectly in the action and the command checks `conclusion,status`; it does not retrieve or assert duration, and the listed `files` omit the phase `05-VERIFICATION.md` artifact that the phase context requires to contain the evidence.",
+      "recurrence": 1,
+      "disposition": "open",
+      "driftDetected": false,
+      "driftFields": [],
+      "evidenceStatus": "verified"
+    }
+  ],
+  "activeFindings": [],
+  "recurrenceMap": {
+    "BL-PLAN-1": 1,
+    "BL-PLAN-2": 1,
+    "BL-PLAN-3": 1,
+    "WR-PLAN-4": 1,
+    "WR-PLAN-5": 1
+  },
+  "backlogFindings": [],
+  "arbitrationHistory": [],
+  "escalationReason": null,
+  "failureReason": null,
+  "failedStep": null,
+  "configSnapshot": {
+    "verifyCommands": [
+      "node --test tests/dispatch-contract.test.cjs tests/dispatch-loop.test.cjs tests/dispatch-verify.test.cjs tests/dispatch-lane.test.cjs tests/dispatch-cli.test.cjs"
+    ],
+    "allowEmptyVerify": false,
+    "maxFixerFiles": 5
+  },
+  "roundBaselineDirtyFiles": [],
+  "expectedDirtyFiles": [
+    "gsd-core/bin/lib/dispatch-lane.cjs",
+    "gsd-core/bin/lib/dispatch-loop.cjs",
+    "gsd-core/bin/lib/dispatch-verify.cjs"
+  ],
+  "stateSeq": 6,
+  "opencodeSessions": [
+    {
+      "round": 1,
+      "role": "check",
+      "sessionId": "ses_d4067a4eaffenwgmx3yZrz9wf5",
+      "timestamp": "2026-12-29T02:20:32.110Z"
+    },
+    {
+      "round": 1,
+      "role": "revise",
+      "sessionId": "ses_d40668d33ffelsQcGk0ARlRshO",
+      "timestamp": "2026-12-29T02:22:47.591Z"
+    },
+    {
+      "round": 2,
+      "role": "check",
+      "sessionId": "ses_d4063f38effel5Wieus6h21BsH",
+      "timestamp": "2026-12-29T02:24:17.438Z"
+    }
+  ],
+  "verifySkipped": false,
+  "verify_skipped": false,
+  "verifyDirtyFiles": []
+}

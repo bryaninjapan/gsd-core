@@ -1,0 +1,33 @@
+{
+  "version": "1.0",
+  "timestamp": "2027-01-02T17:58:00+09:00",
+  "phase": "08",
+  "phase_name": "hermes-runtime-lane-and-read-only-verify-dispatch",
+  "phase_dir": ".planning/phases/08-hermes-runtime-lane-and-read-only-verify-dispatch",
+  "plan": 1,
+  "task": 0,
+  "total_tasks": 4,
+  "status": "paused",
+  "completed_tasks": [
+    {"id": 0, "name": "Phase 7 Completion Gate PASS & closure (VERIFY-phase7-fix.md, REVIEW-DONE-phase7-r2.md)", "status": "done", "commit": "c8826ac84"},
+    {"id": 0, "name": "Phase 8 interactive discuss, research, plans (08-CONTEXT.md, 08-RESEARCH.md, 08-01-PLAN.md, 08-02-PLAN.md), internal gsd-plan-checker PASS", "status": "done", "commit": "c8826ac84"}
+  ],
+  "remaining_tasks": [
+    {"id": 1, "name": "Read .planning/muse/REVIEW-phase8.md and fix 4 BLOCKER + 3 WARNING from Muse Planning Gate Round 1, then re-submit REVIEW-REQUEST.md", "status": "not_started"},
+    {"id": 2, "name": "Execute 08-01-PLAN.md (LANE-04 Hermes runtime lane + adversarial write test + calibration/E2E) after Muse Planning Gate PASS", "status": "not_started"},
+    {"id": 3, "name": "Execute 08-02-PLAN.md (LANE-05 read-only verify in LoopMode + executeDispatchRole) after 08-01", "status": "not_started"}
+  ],
+  "blockers": [
+    {"description": "Muse Planning Gate Round 1 returned ISSUES (4 blockers, 3 warnings) in .planning/muse/REVIEW-phase8.md (REVIEW-DONE.md next: fix_and_resubmit)", "type": "technical", "workaround": "Read .planning/muse/REVIEW-phase8.md on resume, fix all 4 blockers + 3 warnings, re-run gsd-plan-checker, and re-submit REVIEW-REQUEST.md before executing Phase 8."}
+  ],
+  "async_jobs": [],
+  "human_actions_pending": [],
+  "decisions": [
+    {"decision": "LANE-04 binds review.models.hermes=nararouter/glm-5.3-flash-free, uses hermes chat --query-file - --oneshot -Q --format text --safe-mode, and requires a real adversarial write-attempt test (proving --safe-mode + GSD dirty-tree guard actually blocks/reverts writes)", "rationale": "User discuss decision (2027-01-02): do not trust --safe-mode flag name alone", "phase": "08"},
+    {"decision": "LANE-05 supports read-only 'verify' in both LoopMode and executeDispatchRole({ role: 'verify' }), with external execute explicitly excluded", "rationale": "User discuss decision (2027-01-02)", "phase": "08"},
+    {"decision": "Phase 7 lane Stryker stop-loss accepted at 70.18% (+1.18pp < 5pp), 405 mutants carried to v2.2, break=80 unchanged", "rationale": "User stop-loss & Muse VERIFY-phase7-fix.md PASS", "phase": "07"}
+  ],
+  "uncommitted_files": [],
+  "next_action": "Read .planning/muse/REVIEW-DONE.md and .planning/muse/REVIEW-phase8.md, archive REVIEW-DONE.md to REVIEW-DONE-phase8-r1.md after reading, fix the 4 blockers and 3 warnings in Phase 8 plans, re-verify with gsd-plan-checker, and re-submit REVIEW-REQUEST.md.",
+  "context_notes": "Phase 7 is Complete (c8826ac84 on origin/my-feature). Phase 8 Planning Gate Round 1 just returned ISSUES (REVIEW-phase8.md). User invoked /gsd-pause-work before fixing/resubmitting."
+}

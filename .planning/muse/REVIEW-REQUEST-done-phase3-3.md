@@ -1,0 +1,32 @@
+workspace: gsd-core
+stage: completion
+target: phase3
+files:
+  - src/dispatch-contract.cts
+  - src/dispatch-loop.cts
+  - src/dispatch-verify.cts
+  - src/dispatch-lane.cts
+  - gsd-core/bin/gsd-tools.cjs
+  - gsd-core/workflows/plan-phase.md
+  - gsd-core/workflows/code-review.md
+  - gsd-core/workflows/code-review-fix.md
+  - docs/CLI-TOOLS.md
+  - docs/reference/coverage-matrix.md
+  - tests/dispatch-contract.test.cjs
+  - tests/dispatch-loop.test.cjs
+  - tests/dispatch-verify.test.cjs
+  - tests/dispatch-lane.test.cjs
+  - tests/dispatch-cli.test.cjs
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-01-SUMMARY.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-02-SUMMARY.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-E2E-RUN.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/03-VERIFICATION.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/e2e-artifacts/plan-DISPATCH-STATE.json
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/e2e-artifacts/plan-gsd-review-opencode.md
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/e2e-artifacts/code-DISPATCH-STATE.json
+  - .planning/phases/03-opencode-lane-extension-workflow-opt-in-ci-alignment/e2e-artifacts/code-gsd-review-opencode.md
+  - .planning/REQUIREMENTS.md
+  - .planning/ROADMAP.md
+  - .planning/STATE.md
+zero_warning: true
+note: "Round 3 completion review: resolved VERIFY-phase3-fix.md B1-B6 and W1-W8. Real Phase 3 linked-worktree E2E (opencode v2.6.7 nararouter/gpt-6-luna-free) CONVERGED for both plan-check<->revise (iter 2) and code-review<->code-fixer (iter 3) with raw outputs & DISPATCH-STATE saved in e2e-artifacts/. All 25/25 dispatch unit tests, 530/533 core regression tests, and Windows-supported lint:ci:checks passed. Note: full npm run test:unit 64-chunk runner hung on chunk 1/64 in sandbox (4213-progress-helpers passed 8/8 directly)."

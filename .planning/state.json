@@ -1,0 +1,28 @@
+{
+  "contract": "1.0.0",
+  "flavor": "core",
+  "milestone": "v1.0",
+  "phases": [
+    {
+      "number": "1",
+      "name": "Contract Layer & History Reuse",
+      "status": "complete"
+    },
+    {
+      "number": "2",
+      "name": "Deterministic Dispatch Loop & Verify Runner",
+      "status": "complete"
+    },
+    {
+      "number": "3",
+      "name": "OpenCode Lane Extension, Workflow Opt-in & CI Alignment",
+      "status": "complete"
+    }
+  ],
+  "next": {
+    "command": "/gsd-new-milestone",
+    "label": "Start a new milestone",
+    "reason": "All phases complete — start a new milestone"
+  },
+  "updated_at": "2026-12-28T16:06:09.242Z"
+}

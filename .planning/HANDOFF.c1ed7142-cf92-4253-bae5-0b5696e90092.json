@@ -1,0 +1,22 @@
+{
+  "version": "1.0",
+  "session_id": "c1ed7142-cf92-4253-bae5-0b5696e90092",
+  "created_at": "2027-01-02T05:42:00+09:00",
+  "milestone": "v2.1",
+  "phase": "07-mutation-gate-hardening-and-skill-packaging",
+  "phase_status": "pending_external_review (07-01 & 07-02 executed on Mac mini M4)",
+  "last_commit": "c8826ac84ac75ea1eff27a712feaefb72b38ef0b",
+  "branch": "my-feature",
+  "status": "paused",
+  "migration_trial_decision": {
+    "date": "2027-01-02",
+    "summary": "User approved migration trial: Orca as runtime, Claude as primary model, roles unchanged (implementer switched to Claude, Azhen retains final review & closeout authority), install needs-you-inbox plugin to verify token accounting.",
+    "next_gate": "Do NOT open a new phase yet; wait for CLAUDE.md review to finish, then open gsdcore workspace in Orca to trial a small phase."
+  },
+  "remaining": [
+    "Await Muse Completion Gate & user decision on #5504 (skills/stryker-mutation-hardening/SKILL.md vs claude plugin manifest parity)",
+    "Review CLAUDE.md before starting Orca migration trial",
+    "Open gsdcore workspace in Orca with needs-you-inbox plugin to trial a small phase"
+  ],
+  "next_action": "Paused. Wait for CLAUDE.md review completion; do NOT open a new phase yet."
+}

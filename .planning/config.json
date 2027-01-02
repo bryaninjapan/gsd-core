@@ -1,0 +1,33 @@
+{
+  "model_profile": "balanced",
+  "commit_docs": false,
+  "workflow": {
+    "research": true,
+    "plan_check": true,
+    "verifier": true,
+    "code_review": true,
+    "text_mode": true,
+    "compact_content": false,
+    "dispatch_loop": {
+      "enabled": true,
+      "zero_warning": false,
+      "max_rounds": 3,
+      "verify_timeout_ms": 180000,
+      "verify_commands": [
+        "node --test tests/dispatch-contract.test.cjs tests/dispatch-loop.test.cjs tests/dispatch-verify.test.cjs tests/dispatch-lane.test.cjs tests/dispatch-cli.test.cjs"
+      ],
+      "allow_empty_verify": false
+    }
+  },
+  "git": {
+    "branching_strategy": "none"
+  },
+  "review": {
+    "timeouts": {
+      "opencode": 300000
+    },
+    "models": {
+      "opencode": "nararouter/glm-5.3-flash-free"
+    }
+  }
+}

@@ -34,7 +34,6 @@ animation/
 # Internal planning documents
 reports/
 RAILROAD_ARCHITECTURE.md
-.planning/
 analysis/
 docs/GSD-MASTER-ARCHITECTURE.md
 docs/GSD-RUST-IMPLEMENTATION-GUIDE.md
@@ -404,6 +403,7 @@ build/
 /gsd-core/bin/lib/undo-commit-selection.cjs
 /gsd-core/bin/lib/criterion-baseline.cjs
 /gsd-core/bin/lib/criterion-replay.cjs
+/gsd-core/bin/lib/dispatch/
 __pycache__/
 *.pyc
 .venv/

@@ -1,0 +1,69 @@
+{
+  "generatedAt": "2026-12-29T20:38:11.660Z",
+  "requirementsPath": ".planning/REQUIREMENTS.md",
+  "entries": [
+    {
+      "id": "DEBT-01",
+      "from": "gsd-core/workflows/plan-phase.md",
+      "to": "gsd-core/bin/gsd-tools.cjs",
+      "contract": "AUTO_MODE/PHASE_NUMBER & fail-closed code_review gate",
+      "evidence": "tests/dispatch-cli.test.cjs:191"
+    },
+    {
+      "id": "DEBT-02",
+      "from": "src/dispatch/lane.cts",
+      "to": "src/dispatch/loop.cts",
+      "contract": "strictReadDispatchLoopConfig & loadDispatchStateStrict schema",
+      "evidence": "src/dispatch/lane.cts:105"
+    },
+    {
+      "id": "DEBT-03",
+      "from": "src/dispatch/verify.cts",
+      "to": "src/dispatch/lane.cts",
+      "contract": "per-round baseline dirty reset & rename-to-claim CAS",
+      "evidence": "src/dispatch/verify.cts:401"
+    },
+    {
+      "id": "DEBT-04",
+      "from": "src/dispatch/contract.cts",
+      "to": "src/dispatch/loop.cts",
+      "contract": "hasExplicitPassMarker strict heading/fence & drift escalation",
+      "evidence": "src/dispatch/contract.cts:891"
+    },
+    {
+      "id": "DEBT-05",
+      "from": "docs/CLI-TOOLS.md",
+      "to": "gsd-core/bin/gsd-tools.cjs",
+      "contract": "dispatch-loop CLI docs, prompt cap & rollback error propagation",
+      "evidence": "docs/CLI-TOOLS.md:1568"
+    },
+    {
+      "id": "GATE-01",
+      "from": "stryker.dispatch.config.mjs",
+      "to": "gsd-core/bin/lib/dispatch/*.cjs",
+      "contract": "per-module mutation threshold (break 80 contract/loop/verify, ratchet 65 lane partial)",
+      "evidence": "stryker.dispatch.config.mjs:58"
+    },
+    {
+      "id": "GATE-02",
+      "from": "src/dispatch/calibration.cts",
+      "to": "src/dispatch/lane.cts",
+      "contract": "verifyCalibratedModel fail-closed on unset/missing/expired/failed model",
+      "evidence": "src/dispatch/lane.cts:1380"
+    },
+    {
+      "id": "GATE-03",
+      "from": "src/dispatch/logbook.cts",
+      "to": "gsd-core/workflows/audit-milestone.md",
+      "contract": "DISPATCH-LOGBOOK.jsonl worker isolation & --force audit aggregation",
+      "evidence": "src/dispatch/logbook.cts:18"
+    },
+    {
+      "id": "GATE-04",
+      "from": "src/dispatch/integration-lane.cts",
+      "to": "gsd-core/bin/gsd-tools.cjs",
+      "contract": "1:1 REQUIREMENTS contract + read-only gsd-integration-checker file:line check",
+      "evidence": "src/dispatch/integration-lane.cts:197"
+    }
+  ]
+}
