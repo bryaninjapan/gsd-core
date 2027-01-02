@@ -18,14 +18,14 @@ progress:
 See: `.planning/PROJECT.md` (updated 2026-12-30 for Milestone v2.1)
 
 **Core value:** Establish an `ubuntu-latest` CI full-suite baseline, close remaining anti-cheat and mutation-gate residuals (`contract` 83–85%, `lane` 80%), and expand read-only dispatch capabilities (`LANE-04` Hermes + `LANE-05` read-only `verify`).
-**Current focus:** Phase 7 **Complete** (`VERIFY-phase7-fix.md` Round 2 `PASS`, `BLOCKER 0 / WARNING 3`, `REVIEW-DONE-phase7-r2.md`). Transitioning to Phase 8 (`LANE-04` Hermes runtime lane + `LANE-05` read-only `verify` dispatch; external `execute` excluded).
+**Current focus:** Phase 7 **Complete** (`VERIFY-phase7-fix.md` Round 2 `PASS`, `BLOCKER 0 / WARNING 3`, `REVIEW-DONE-phase7-r2.md`). Phase 8 規劃關口 round 1 **ISSUES**（`REVIEW-DONE.md`：`blocker: 4`、`warning: 3`、`next: fix_and_resubmit`，報告 `REVIEW-phase8.md`）。Plan 待修（B1–B4）後重送規劃關口；未 PASS 前不 execute（`LANE-04` Hermes runtime lane + `LANE-05` read-only `verify` dispatch；external `execute` excluded）。
 
 ## Current Position
 
 Phase: 8 of 8 (v2.1 Phase 3: Hermes Runtime Lane & Read-Only Verify Dispatch)
 Plan: 0/2 plans executed (`08-01-PLAN.md`, `08-02-PLAN.md` verified by `gsd-plan-checker`, `0` blockers/warnings)
-Status: `awaiting_planning_gate` — submitted `.planning/muse/REVIEW-REQUEST.md` (`stage: planning`, `target: phase-08`); waiting for Muse Planning Gate `PASS`.
-Last activity: 2027-01-02 — Phase 8 `08-CONTEXT.md`, `08-RESEARCH.md`, `08-01-PLAN.md`, `08-02-PLAN.md` created and verified; Planning Gate `REVIEW-REQUEST.md` submitted.
+Status: `awaiting_planning_gate` — round 1 ISSUES（B1–B4 待修）；plan 修復後重送 `.planning/muse/REVIEW-REQUEST.md`（`stage: planning`，`target: phase-08`，round 2），等待 Muse Planning Gate `PASS`。
+Last activity: 2027-01-03 — Phase 8 規劃關口 round 1 ISSUES 落盤（`REVIEW-DONE.md`）；STATE 同步；plan 修復尚未開始。
 
 ## Accumulated Context
 
@@ -49,6 +49,6 @@ Last activity: 2027-01-02 — Phase 8 `08-CONTEXT.md`, `08-RESEARCH.md`, `08-01-
 
 ## Session Continuity
 
-Last session: 2027-01-01
-Stopped at: Phase 7 Planning Gate PASS (`REVIEW-DONE-phase7-r1.md`) — migrating to Mac for execution
-Next action: On Mac, execute `07-01-PLAN.md` directly (`/gsd-execute-phase 7`), do NOT re-submit Planning Gate `REVIEW-REQUEST.md`.
+Last session: 2027-01-03
+Stopped at: Phase 8 規劃關口 round 1 ISSUES（B1–B4）；plan 尚未修改。
+Next action: 修 `08-CONTEXT.md`、`08-01-PLAN.md`、`08-02-PLAN.md` 的 B1–B4，commit + push 後寫 `REVIEW-REQUEST.md`（round 2）並停下報告人類；不得 execute Phase 8。
